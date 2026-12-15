@@ -2,10 +2,16 @@ using System;
 using System.IO;
 using System.Text;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 // Directory enumeration supplies cached file-entry lengths. No contents or allocation handles are opened.
 public static class ReclaimFolderTotals {
   const int Unsafe = 0x441400;
+  [StructLayout(LayoutKind.Sequential)] struct FileIdInfo { public ulong Volume, Low, High; }
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFileW(string p,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,out FileIdInfo info,uint size);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetVolumeInformationW(string root,StringBuilder label,uint labelSize,out uint serial,out uint maximum,out uint flags,StringBuilder fileSystem,uint fileSystemSize);
   static string Native(string p) { return p.StartsWith("\\\\?\\") ? p : "\\\\?\\" + p; }
   static string J(string s) {
     StringBuilder b=new StringBuilder("\"");
@@ -17,6 +23,19 @@ public static class ReclaimFolderTotals {
   static long Ms(DateTime date) { return (date.ToUniversalTime().Ticks-621355968000000000L)/10000; }
   static void DirectoryRow(string p,long bytes,long files,bool complete,long stamp,long birth,int children,bool git,Cached cache) {
     Console.WriteLine("{\"type\":\"directory\",\"path\":"+J(p)+",\"directBytes\":"+bytes+",\"directFiles\":"+files+",\"complete\":"+(complete?"true":"false")+",\"stamp\":"+stamp+",\"birthStamp\":"+birth+",\"childCount\":"+children+",\"hasGitFile\":"+(git?"true":"false")+",\"estimated\":"+(cache!=null?"true":"false")+(cache!=null?",\"measuredAt\":"+J(cache.MeasuredAt)+",\"cachedDirectories\":"+cache.Directories:"")+"}");
+  }
+  static void ReadRootIdentity(string root,out string volumeId,out string rootDirId) {
+    volumeId=null;rootDirId=null;
+    uint serial,maximum,flags;StringBuilder fs=new StringBuilder(256);
+    if(!GetVolumeInformationW(Path.GetPathRoot(root),null,0,out serial,out maximum,out flags,fs,256))return;
+    using(SafeFileHandle handle=CreateFileW(Native(root),0x0080,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
+      if(handle.IsInvalid)return;
+      FileIdInfo id;
+      if(!GetFileInformationByHandleEx(handle,18,out id,(uint)Marshal.SizeOf(typeof(FileIdInfo))))return;
+      if((id.Volume==0&&serial==0)||(id.High==0&&id.Low==0))return;
+      volumeId=id.Volume.ToString("x16")+"-"+serial.ToString("x8")+"-"+fs.ToString().ToLowerInvariant();
+      rootDirId=id.High.ToString("x16")+id.Low.ToString("x16");
+    }
   }
   static Dictionary<string,Cached> Cache(string file) {
     Dictionary<string,Cached> result=new Dictionary<string,Cached>(StringComparer.OrdinalIgnoreCase);
@@ -46,11 +65,18 @@ public static class ReclaimFolderTotals {
     }
   }
   public static void Run(string root,string[] exclusions,bool cloud,string cacheFile,long minimum) {
+    Run(root,exclusions,cloud,cacheFile,minimum,null,null);
+  }
+  public static void Run(string root,string[] exclusions,bool cloud,string cacheFile,long minimum,string expectedVolumeId,string expectedRootDirId) {
     if(exclusions==null)exclusions=new string[0];
     root=Path.GetFullPath(root);
     if(root.Length<3||root[1]!=':'||root[2]!='\\')throw new IOException("Choose an absolute local drive folder.");
     Ancestors(root);
-    Dictionary<string,Cached> cache=Cache(cacheFile);
+    string volumeId,rootDirId;
+    ReadRootIdentity(root,out volumeId,out rootDirId);
+    Console.WriteLine("{\"type\":\"root-identity\",\"volumeId\":"+(volumeId!=null?J(volumeId):"null")+",\"rootDirId\":"+(rootDirId!=null?J(rootDirId):"null")+"}");
+    bool identityMatches=!String.IsNullOrEmpty(volumeId)&&!String.IsNullOrEmpty(rootDirId)&&!String.IsNullOrEmpty(expectedVolumeId)&&!String.IsNullOrEmpty(expectedRootDirId)&&volumeId==expectedVolumeId&&rootDirId==expectedRootDirId;
+    Dictionary<string,Cached> cache=(!String.IsNullOrEmpty(cacheFile)&&identityMatches)?Cache(cacheFile):new Dictionary<string,Cached>(StringComparer.OrdinalIgnoreCase);
     Stack<string> pending=new Stack<string>();pending.Push(root);
     while(pending.Count>0) {
       string dir=pending.Pop();long bytes=0,files=0,stamp=0,birth=0;int children=0;bool complete=true,git=false;

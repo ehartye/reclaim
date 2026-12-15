@@ -245,7 +245,7 @@ test("all-blocked results use documentation where provided and inspection otherw
 test("empty results open filters rather than imply zero opportunity", () => {
   const result = present(row({ candidates: [] }));
   assert.equal(result.action.kind, "review-filters");
-  assert.equal(result.action.reason, "No matches under saved filters.");
+  assert.equal(result.action.reason, "No recorded matches under saved filters.");
   assert.equal(result.canPrepare, false);
   assert.equal(
     present(row({ candidates: [], preparationDeadline: NOW })).action.kind,
@@ -326,4 +326,48 @@ test("dirty settings block compact checks, switching, batch and preparation whil
   assert.equal(unrun.action.disabled, true);
   assert.match(unrun.action.reason, /Unsaved changes/);
   assert.deepEqual(value, before, "presentation never mutates evidence");
+});
+
+test("unverified leads never become eligible for cleanup while annotation-only age hints never block eligible cleanup", () => {
+  for (const extra of [
+    { classification: "unverified-lead" },
+    { sizeEvidence: { kind: "cached", logicalBytes: 700_000_000, measuredAt: "2026-11-01T00:00:00Z" } },
+    { sizeEvidence: { kind: "lower-bound", logicalBytes: 700_000_000, measuredAt: "2026-11-01T00:00:00Z" } },
+    { sizeEvidence: { kind: "unknown", logicalBytes: null, measuredAt: null } },
+    { estimated: true, complete: false },
+  ]) {
+    const view = presentRoutineCandidate(
+      definition("generated-output"),
+      candidate(extra),
+    );
+    assert.equal(view.unverifiedLead, true);
+    assert.equal(view.eligibleForReview, false);
+    assert.equal(view.reviewOnly, true);
+    assert.equal(view.label, "Threshold unverified · Review only");
+  }
+
+  for (const ageState of ["off", "recent", "possible-old", "unknown"]) {
+    const value = row({
+      candidates: [
+        candidate({
+          ageState,
+          newestActivityAt: NOW - 1000,
+          classification: "qualified-match",
+          sizeEvidence: {
+            kind: "measured",
+            logicalBytes: 600_000_000,
+            measuredAt: new Date(NOW).toISOString(),
+          },
+        }),
+      ],
+    });
+    value.run.sourceInventoryAt = new Date(NOW).toISOString();
+    const res = present(value);
+    assert.equal(res.action.kind, "review-folders");
+    assert.equal(res.canPrepare, true);
+    assert.equal(res.counts.eligibleForReview, 1);
+    assert.equal(res.thresholdCounts.qualifiedMatches, 1);
+    assert.equal(res.thresholdCounts.unverifiedLeads, 0);
+    assert.equal(res.sourceInventoryAt, new Date(NOW).toISOString());
+  }
 });

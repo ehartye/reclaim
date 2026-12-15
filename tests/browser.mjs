@@ -29,9 +29,11 @@ const base = `http://127.0.0.1:${app.server.address().port}`;
 async function scan() {
   const before = app.state.scans.length;
   await page.getByRole("button", { name: "New scan", exact: true }).click();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
   await page.getByLabel("Folder path", { exact: true }).fill(root);
   await page.getByLabel("Folder size greater than", { exact: true }).fill("0");
-  await page.getByLabel("Quick scan", { exact: true }).uncheck();
   await page.getByRole("button", { name: "Start scan", exact: true }).click();
   await expect
     .poll(() => app.state.scans.length, { timeout: 15000 })
@@ -40,6 +42,7 @@ async function scan() {
 }
 try {
   await page.goto(base);
+  await expect(page.locator(".topbar")).not.toContainText("Read-only analysis");
   await expect(
     page.getByRole("heading", { name: "No folder scans yet", exact: true }),
   ).toBeVisible();

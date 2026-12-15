@@ -9,9 +9,21 @@ import {
   Files,
   LoaderCircle,
 } from "lucide-react";
+import {
+  adaptLegacyDirectoryEvidence,
+  adaptLegacyReportEvidence,
+  classifyThresholdEvidence,
+  isValidIsoDate,
+} from "../../shared/inventory-evidence.ts";
 import { basename, parent } from "../types";
-import type { Scan, Directory, FolderInspection } from "../types";
-import type { IgnoredFolderResult } from "../types";
+import type {
+  Scan,
+  Directory,
+  FolderInspection,
+  IgnoredFolderResult,
+  SizeEvidence,
+  ThresholdClassificationResult,
+} from "../types";
 import { IgnoredFolders } from "./IgnoredFolders";
 import { folderBytes } from "../folder-format";
 function savedIgnoredPreference(): { active: boolean; minimum: number } | null {
@@ -74,6 +86,7 @@ const categoryNames: Record<string, string[]> = {
 };
 export function LargeFolders({
   scan,
+  canScan = true,
   onScan,
   onReveal,
   onInspect,
@@ -82,7 +95,11 @@ export function LargeFolders({
   changedSinceScan = false,
 }: {
   scan: Scan;
-  onScan: (minimumBytes: number) => void;
+  canScan?: boolean;
+  onScan: (
+    minimumBytes: number,
+    folderScanMode?: "fresh" | "quick" | "cached",
+  ) => void;
   onReveal: (path: string) => void;
   onInspect: (path: string, offset?: number) => Promise<FolderInspection>;
   onPrepare?: (request: { scanId: string; directoryPath: string }) => void;
@@ -102,6 +119,7 @@ export function LargeFolders({
     [expanded, setExpanded] = useState<Set<string>>(new Set()),
     [filterCollapsed, setFilterCollapsed] = useState<Set<string>>(new Set()),
     [limits, setLimits] = useState<Record<string, number>>({}),
+    [unverifiedLimit, setUnverifiedLimit] = useState(pageSize),
     [inspections, setInspections] = useState<Record<string, FolderInspection>>(
       {},
     ),
@@ -111,7 +129,25 @@ export function LargeFolders({
   const inspectionRevisions = useRef(new Map<string, number>());
   const valid =
     Number.isFinite(minimum) && minimum >= 0 && minimum <= 1024 ** 5 / 1000000;
+  const minimumBytes = valid ? Math.round(minimum * 1000000) : 500000000;
   const filtering = !!query.trim() || category !== "all";
+  const reportEvidence = useMemo(() => {
+    const adapted = adaptLegacyReportEvidence(scan);
+    return {
+      lifecycle: scan.lifecycle ?? adapted.lifecycle,
+      coverage: scan.coverage ?? adapted.coverage,
+      freshness: scan.freshness ?? adapted.freshness,
+      sizeEvidence: scan.sizeEvidence ?? adapted.sizeEvidence,
+    };
+  }, [scan]);
+  const sourceInventoryAt = isValidIsoDate(
+    reportEvidence.freshness.sourceInventoryAt,
+  )
+    ? reportEvidence.freshness.sourceInventoryAt
+    : isValidIsoDate(scan.completedAt)
+      ? scan.completedAt
+      : null;
+
   const tree = useMemo(() => {
     const rows = new Map(scan.directories.map((d) => [d.path, d]));
     if (!rows.has(scan.root))
@@ -119,14 +155,33 @@ export function LargeFolders({
         path: scan.root,
         bytes: scan.totalBytes,
         fileCount: scan.fileCount,
+        sizeEvidence: reportEvidence.sizeEvidence,
+        freshness: reportEvidence.freshness,
       });
     const worktreePaths = new Set(
       scan.directories.filter((d) => d.hasGitFile).map((d) => d.path),
     );
+    const evidenceByPath = new Map<
+      string,
+      {
+        sizeEvidence: SizeEvidence;
+        threshold: ThresholdClassificationResult;
+      }
+    >();
     const matches = new Set<string>(),
-      included = new Set<string>([scan.root]);
+      included = new Set<string>([scan.root]),
+      unverifiedLeads: Directory[] = [];
     const childMap = new Map<string, Directory[]>();
+    const queryLower = query.trim().toLowerCase();
     for (const d of rows.values()) {
+      const sizeEvidence =
+        d.sizeEvidence && typeof d.sizeEvidence === "object"
+          ? d.sizeEvidence
+          : adaptLegacyDirectoryEvidence(d, scan).sizeEvidence;
+      const threshold = classifyThresholdEvidence(sizeEvidence, minimumBytes, {
+        sourceInventoryAt,
+      });
+      evidenceByPath.set(d.path, { sizeEvidence, threshold });
       const relative =
         d.path === scan.root
           ? ""
@@ -153,19 +208,19 @@ export function LargeFolders({
         (category === "worktrees"
           ? inWorktree
           : segments.some((s) => categoryNames[category]?.includes(s)));
-      if (
-        valid &&
-        d.bytes > minimum * 1000000 &&
-        categoryMatch &&
-        d.path.toLowerCase().includes(query.trim().toLowerCase())
-      ) {
-        matches.add(d.path);
-        let p = d.path;
-        while (rows.has(p) && !included.has(p)) {
-          included.add(p);
-          const next = parent(p);
-          if (next === p) break;
-          p = next;
+      const textMatch = !queryLower || d.path.toLowerCase().includes(queryLower);
+      if (valid && categoryMatch && textMatch) {
+        if (threshold.classification === "qualified-match") {
+          matches.add(d.path);
+          let p = d.path;
+          while (rows.has(p) && !included.has(p)) {
+            included.add(p);
+            const next = parent(p);
+            if (next === p) break;
+            p = next;
+          }
+        } else if (threshold.classification === "unverified-lead") {
+          unverifiedLeads.push(d);
         }
       }
     }
@@ -177,9 +232,21 @@ export function LargeFolders({
       childMap.set(owner, list);
     }
     for (const list of childMap.values())
-      list.sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path));
-    return { root: rows.get(scan.root)!, matches, childMap };
-  }, [scan, minimum, query, category, valid]);
+      list.sort(
+        (a, b) => (b.bytes ?? -1) - (a.bytes ?? -1) || a.path.localeCompare(b.path),
+      );
+    unverifiedLeads.sort(
+      (a, b) => (b.bytes ?? -1) - (a.bytes ?? -1) || a.path.localeCompare(b.path),
+    );
+    return {
+      root: rows.get(scan.root)!,
+      matches,
+      unverifiedLeads,
+      evidenceByPath,
+      childMap,
+    };
+  }, [scan, reportEvidence, sourceInventoryAt, minimumBytes, query, category, valid]);
+
   async function inspect(path: string, offset = 0) {
     const revision = (inspectionRevisions.current.get(path) || 0) + 1;
     inspectionRevisions.current.set(path, revision);
@@ -219,7 +286,12 @@ export function LargeFolders({
           : expanded.has(d.path),
       limit = limits[d.path] || pageSize,
       result = inspections[d.path],
-      filesVisible = fileOpen.has(d.path);
+      filesVisible = fileOpen.has(d.path),
+      info = tree.evidenceByPath.get(d.path),
+      sizeKind = info?.sizeEvidence.kind ?? "unknown",
+      isUnverified = info?.threshold.classification === "unverified-lead",
+      isQualified = info?.threshold.classification === "qualified-match",
+      displayBytes = info?.sizeEvidence.logicalBytes ?? d.bytes;
     return (
       <div className="folder-tree-branch" key={d.path}>
         <div
@@ -255,26 +327,39 @@ export function LargeFolders({
               {!tree.matches.has(d.path) && (
                 <span className="folder-context">Ancestor</span>
               )}
+              {isUnverified && (
+                <span className="folder-context unverified-badge">
+                  Threshold unverified · Review only
+                </span>
+              )}
               <code>{d.path}</code>
               <small>
                 {d.fileCount.toLocaleString()} file entries · includes
-                subfolders{d.estimated ? " · Estimated" : ""}
-                {d.complete === false && !d.estimated ? " · Incomplete" : ""}
+                subfolders
+                {sizeKind === "cached" ? " · Cached estimate" : ""}
+                {sizeKind === "lower-bound" ? " · Lower bound" : ""}
+                {sizeKind === "unknown" ? " · Size unknown" : ""}
                 {d.measuredAt ? ` · ${date(d.measuredAt)}` : ""}
               </small>
             </div>
           </div>
           <div
             className="large-folder-bytes"
-            title={`${d.bytes.toLocaleString()} bytes`}
+            title={
+              typeof displayBytes === "number"
+                ? `${displayBytes.toLocaleString()} bytes`
+                : "Size unknown"
+            }
           >
             <strong>
-              {d.estimated ? "≈ " : ""}
-              {folderBytes(d.bytes)}
+              {typeof displayBytes !== "number"
+                ? "Size unknown"
+                : `${sizeKind === "cached" ? "≈ " : ""}${folderBytes(displayBytes)}`}
             </strong>
           </div>
           <div className="folder-row-actions">
             {onPrepare &&
+              isQualified &&
               (d.hasGitFile ||
                 categoryNames.builds.includes(name.toLowerCase()) ||
                 categoryNames.dependencies.includes(name.toLowerCase())) && (
@@ -386,6 +471,12 @@ export function LargeFolders({
       </div>
     );
   }
+  const hasMembershipGap =
+    Boolean(scan.folderSizing?.prunedDirectoryCount) ||
+    reportEvidence.coverage.omissions.limited > 0 ||
+    reportEvidence.sizeEvidence.kind === "cached" ||
+    Boolean(scan.folderSizing?.estimated);
+
   return (
     <section className="panel folder-size-results">
       <div className="panel-heading">
@@ -398,20 +489,19 @@ export function LargeFolders({
         </div>
         <button
           className="primary small"
-          onClick={() =>
-            onScan(valid ? Math.round(minimum * 1000000) : 500000000)
-          }
+          disabled={!canScan}
+          onClick={() => onScan(minimumBytes, "fresh")}
         >
           <RefreshCw size={15} />
-          Scan folder totals
+          Refresh inventory
         </button>
       </div>
       {changedSinceScan && (
         <div className="alert">
           <span>
             <strong>Cleanup changed this search area after the scan.</strong>{" "}
-            Saved folder totals are a snapshot from before cleanup. Run another
-            scan for current sizes.
+            Saved folder totals are a snapshot from before cleanup. Run Refresh
+            inventory for current sizes.
           </span>
         </div>
       )}
@@ -419,9 +509,9 @@ export function LargeFolders({
         <Folder size={18} />
         <code>{scan.root}</code>
         <span>
-          {scan.folderSizing
-            ? "Folder totals scan"
-            : "Recorded full-scan totals"}
+          {sourceInventoryAt
+            ? `Saved inventory · ${date(sourceInventoryAt)}`
+            : "Saved inventory date unavailable"}
         </span>
       </div>
       <div className="folder-total-controls">
@@ -449,6 +539,7 @@ export function LargeFolders({
                   } catch {}
                 }
                 setLimits({});
+                setUnverifiedLimit(pageSize);
               }}
             />
             <span>MB</span>
@@ -465,6 +556,7 @@ export function LargeFolders({
               onChange={(e) => {
                 setQuery(e.target.value);
                 setLimits({});
+                setUnverifiedLimit(pageSize);
                 setFilterCollapsed(new Set());
               }}
             />
@@ -487,6 +579,7 @@ export function LargeFolders({
                 );
               } catch {}
               setLimits({});
+              setUnverifiedLimit(pageSize);
               setFilterCollapsed(new Set());
             }}
           >
@@ -509,9 +602,12 @@ export function LargeFolders({
       {category === "ignored" && onFindIgnored && (
         <IgnoredFolders
           scanId={scan.id}
-          minimumBytes={Math.round(minimum * 1000000)}
+          minimumBytes={minimumBytes}
           query={query}
           valid={valid}
+          canScan={canScan}
+          sourceInventoryAt={sourceInventoryAt}
+          onRefreshInventory={() => onScan(minimumBytes, "fresh")}
           onFind={onFindIgnored}
           onReveal={onReveal}
           onPrepare={onPrepare}
@@ -521,13 +617,21 @@ export function LargeFolders({
         <>
           <div className="folder-total-summary" role="status">
             <strong>
-              {valid ? tree.matches.size.toLocaleString() : 0} matching folders
+              {valid ? tree.matches.size.toLocaleString() : 0} recorded matches
             </strong>
+            <span>
+              {valid ? tree.unverifiedLeads.length.toLocaleString() : 0}{" "}
+              unverified leads
+            </span>
             <span>
               {scan.fileCount.toLocaleString()} file entries in totals
             </span>
             <span>
-              Search area: {scan.folderSizing?.estimated ? "≈ " : ""}
+              Search area:{" "}
+              {reportEvidence.sizeEvidence.kind === "cached" ||
+              scan.folderSizing?.estimated
+                ? "≈ "
+                : ""}
               {folderBytes(scan.totalBytes)}
             </span>
           </div>
@@ -537,51 +641,183 @@ export function LargeFolders({
             deletion savings. Category filters use folder names and Git markers;
             they do not establish safe deletion.
           </p>
-          {scan.folderSizing?.estimated && (
-            <div className="alert">
+          {(reportEvidence.sizeEvidence.kind === "cached" ||
+            scan.folderSizing?.estimated) && (
+            <div className="alert info" role="status">
               <span>
                 <strong>Estimated from saved branch totals.</strong>{" "}
                 {scan.folderSizing.cachedBranchCount} small branches reused
                 {scan.folderSizing.cacheDate
                   ? ` from ${date(scan.folderSizing.cacheDate)}`
                   : ""}
-                . Changes inside skipped branches may be missing. Run a scan
-                with Quick scan unchecked for fresh totals.
+                . Changes inside skipped branches may be missing. Run Refresh
+                inventory in Fresh mode for current totals.
               </span>
+              <button
+                type="button"
+                disabled={!canScan}
+                onClick={() => onScan(minimumBytes, "fresh")}
+              >
+                Refresh inventory
+              </button>
             </div>
           )}
-          {!!scan.folderSizing?.prunedDirectoryCount && (
-            <p className="folder-accounting">
-              {scan.folderSizing.prunedDirectoryCount.toLocaleString()} known
-              directories pruned in Quick scan. Lowering this view’s threshold
-              cannot recover skipped descendants; use a fresh scan to measure
-              them.
-            </p>
+          {hasMembershipGap && (
+            <div className="alert" role="status">
+              <span>
+                {scan.folderSizing?.prunedDirectoryCount
+                  ? `${scan.folderSizing.prunedDirectoryCount.toLocaleString()} known directories pruned in Cached estimate. `
+                  : "Cached pruning or limited inspection omitted some descendants. "}
+                Lowering this view’s threshold cannot recover skipped
+                descendants; run Refresh inventory in Fresh mode to enumerate
+                them.
+              </span>
+              <button
+                type="button"
+                disabled={!canScan}
+                onClick={() => onScan(minimumBytes, "fresh")}
+              >
+                Refresh inventory
+              </button>
+            </div>
           )}
           {(!scan.folderSizing ||
-            (scan.status !== "completed" && !scan.folderSizing.estimated) ||
-            scan.skipped.length > 0 ||
-            scan.errors.length > 0 ||
-            (scan.folderSizing.scopeComplete === false &&
-              !scan.folderSizing.estimated)) && (
-            <div className="alert">
-              <span>
-                {!scan.folderSizing
-                  ? "Saved full-scan totals may have capped coverage. Run a folder totals scan to measure the search area without a file cap."
-                  : "Coverage is incomplete. Skipped or inaccessible paths can leave totals understated; review scan coverage."}
-              </span>
-            </div>
-          )}
+            reportEvidence.lifecycle !== "completed" ||
+            reportEvidence.coverage.status !== "complete" ||
+            reportEvidence.coverage.omissions.policyExcluded > 0 ||
+            reportEvidence.coverage.omissions.protected > 0 ||
+            scan.errors.length > 0) &&
+            !scan.folderSizing?.estimated && (
+              <div className="alert">
+                <span>
+                  {!scan.folderSizing
+                    ? "Saved full-scan totals may have capped coverage. Run Refresh inventory to measure the search area without a file cap."
+                    : "Coverage has omissions or excluded folders. Full-folder totals remain lower bounds; review scan coverage."}
+                </span>
+              </div>
+            )}
           {valid && (
             <div className="folder-tree" aria-label="Folder totals hierarchy">
               {renderFolder(tree.root, 0)}
             </div>
           )}
+          {valid && tree.unverifiedLeads.length > 0 && (
+            <details className="unverified-leads-group">
+              <summary>
+                <span>
+                  <strong>Threshold unverified · Review only</strong>{" "}
+                  <small>
+                    ({tree.unverifiedLeads.length.toLocaleString()} cached,
+                    lower-bound, or unknown-size folders — direct cleanup
+                    disabled until Fresh refresh)
+                  </small>
+                </span>
+              </summary>
+              <div className="unverified-leads-bar">
+                <p>
+                  These folders have cached, partial lower-bound, or unknown
+                  sizes in this saved inventory (including sizes at or below{" "}
+                  {folderBytes(minimumBytes)}). Refresh inventory in Fresh mode
+                  to verify them against the threshold.
+                </p>
+                <button
+                  type="button"
+                  className="secondary small"
+                  disabled={!canScan}
+                  onClick={() => onScan(minimumBytes, "fresh")}
+                >
+                  <RefreshCw size={14} />
+                  Refresh inventory
+                </button>
+              </div>
+              {tree.unverifiedLeads.slice(0, unverifiedLimit).map((lead) => {
+                const info = tree.evidenceByPath.get(lead.path);
+                const kind = info?.sizeEvidence.kind ?? "unknown";
+                const leadBytes = info?.sizeEvidence.logicalBytes ?? lead.bytes;
+                const leadName = basename(lead.path);
+                return (
+                  <div className="unverified-lead-row" key={lead.path}>
+                    <div className="folder-tree-name">
+                      <Folder size={18} />
+                      <div className="large-folder-path">
+                        <strong>{leadName}</strong>
+                        <span className="folder-context unverified-badge">
+                          Threshold unverified · Review only
+                        </span>
+                        <code>{lead.path}</code>
+                        <small>
+                          {lead.fileCount.toLocaleString()} file entries ·{" "}
+                          {kind === "cached"
+                            ? "Cached estimate"
+                            : kind === "lower-bound"
+                              ? "Lower bound"
+                              : "Size unknown"}
+                          {lead.measuredAt
+                            ? ` · ${date(lead.measuredAt)}`
+                            : sourceInventoryAt
+                              ? ` · Inventory ${date(sourceInventoryAt)}`
+                              : ""}
+                        </small>
+                      </div>
+                    </div>
+                    <div
+                      className="large-folder-bytes"
+                      title={
+                        typeof leadBytes === "number"
+                          ? `${leadBytes.toLocaleString()} bytes`
+                          : "Size unknown"
+                      }
+                    >
+                      <strong>
+                        {typeof leadBytes !== "number"
+                          ? "Size unknown"
+                          : `${kind === "cached" ? "≈ " : ""}${folderBytes(leadBytes)}`}
+                      </strong>
+                    </div>
+                    <div className="folder-row-actions">
+                      <button
+                        className="icon-btn"
+                        aria-label={`Open folder ${leadName}`}
+                        onClick={() => onReveal(lead.path)}
+                      >
+                        <ArrowUpRight size={17} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              {tree.unverifiedLeads.length > unverifiedLimit && (
+                <div className="folder-tree-more">
+                  <button
+                    className="secondary small"
+                    onClick={() =>
+                      setUnverifiedLimit(unverifiedLimit + pageSize)
+                    }
+                  >
+                    Show{" "}
+                    {Math.min(
+                      pageSize,
+                      tree.unverifiedLeads.length - unverifiedLimit,
+                    )}{" "}
+                    more unverified leads
+                  </button>
+                  <span>
+                    {unverifiedLimit} of {tree.unverifiedLeads.length} leads
+                  </span>
+                </div>
+              )}
+            </details>
+          )}
           {valid && !tree.matches.size && (
             <div className="empty">
               <Folder size={30} />
-              <h3>No counted folders match</h3>
-              <p>Lower the threshold, clear filters, or scan another folder.</p>
+              <h3>No recorded matches</h3>
+              <p>
+                {sourceInventoryAt
+                  ? `No verified folders above ${folderBytes(minimumBytes)} in the inventory from ${date(sourceInventoryAt)}. `
+                  : `No verified folders above ${folderBytes(minimumBytes)} in this saved inventory. `}
+                Lower the threshold, clear filters, or run Refresh inventory.
+              </p>
             </div>
           )}
           <div className="table-footer">

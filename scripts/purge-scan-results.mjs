@@ -8,6 +8,11 @@ import { promisify } from "node:util";
 import { productionProcessAdapter } from "./purge-processes.mjs";
 import { validateSettings } from "../server/app.mjs";
 import { loadRoutinePresets } from "../server/routine-presets.mjs";
+import { isDataDirectoryLeaseHeld } from "../server/data-ownership.mjs";
+import {
+  isStateTempName,
+  validateLifecyclePayload,
+} from "../server/state-store.mjs";
 
 const exec = promisify(execFile);
 const TOOL = "reclaim-offline-result-purge",
@@ -238,8 +243,14 @@ function classify(relative) {
     ["activation-before.json", "ignored-folder-review.json"].includes(relative)
   )
     return "diagnostic-snapshot";
-  if (relative === "state.tmp") return "state-write-temporary";
-  if (new RegExp(`^intelligence/${UUID}\\.json$`, "i").test(relative))
+  if (isStateTempName(relative)) return "state-write-temporary";
+  if (
+    new RegExp(`^intelligence/${UUID}\\.json$`, "i").test(relative) ||
+    new RegExp(
+      `^intelligence/${UUID}\\.index\\.(?:meta\\.json|ndjson)$`,
+      "i",
+    ).test(relative)
+  )
     return "report-index";
   if (/^intelligence\/folders-[0-9a-f]{64}\.json$/i.test(relative))
     return "folder-cache";
@@ -248,6 +259,10 @@ function classify(relative) {
     relative === "intelligence/measurements.json.tmp" ||
     new RegExp(`^${UUID}\\.breakdown\\.tmp$`, "i").test(relative) ||
     new RegExp(`^intelligence/${UUID}\\.${UUID}\\.tmp$`, "i").test(relative) ||
+    new RegExp(
+      `^intelligence/${UUID}\\.index\\.(?:meta\\.json|ndjson)\\.${UUID}\\.tmp$`,
+      "i",
+    ).test(relative) ||
     new RegExp(
       `^intelligence/folders-[0-9a-f]{64}\\.json\\.${UUID}\\.tmp$`,
       "i",
@@ -265,7 +280,15 @@ async function enumerate(dataDir) {
         full = path.join(directory, name),
         stat = await fs.lstat(full, { bigint: true }),
         kind = classify(relative);
-      if (relative === "state.json") continue;
+      if (
+        [
+          "state.json",
+          "state.previous.json",
+          "owner.lease",
+          "owner-lifecycle.json",
+        ].includes(relative)
+      )
+        continue;
       if (kind) {
         await noLinks(full);
         if (!stat.isFile() || stat.nlink !== 1n)
@@ -432,16 +455,53 @@ async function buildCommit() {
     })
   ).stdout.trim();
 }
+async function assertNoActiveOwnerEvidence(dataDir) {
+  const lifecyclePath = path.join(dataDir, "owner-lifecycle.json");
+  const lifecycleStat = await noLinks(lifecyclePath, { allowMissing: true });
+  if (lifecycleStat) {
+    let parsed;
+    try {
+      parsed = (await boundedJson(lifecyclePath)).value;
+    } catch {
+      fail("Ownership lifecycle marker is unreadable; resolve recovery before purging.");
+    }
+    const check = validateLifecyclePayload(parsed);
+    if (!check.valid || check.marker.state !== "clean") {
+      fail(
+        "Data directory ownership lifecycle is active or uncertain; close Reclaim or recover state before purging.",
+      );
+    }
+  }
+  const leasePath = path.join(dataDir, "owner.lease");
+  const leaseStat = await noLinks(leasePath, { allowMissing: true });
+  if (leaseStat) {
+    if (!leaseStat.isFile() || leaseStat.nlink !== 1n) {
+      fail("owner.lease is not a singly-linked regular file.");
+    }
+    const leaseStatus = await isDataDirectoryLeaseHeld(dataDir);
+    if (leaseStatus.held) {
+      fail("Data directory owner lease is held by a live writer; maintenance refused.");
+    }
+  }
+}
+
 export async function inventory(options) {
   const location = await paths(options);
   if (await noLinks(location.receipt, { allowMissing: true }))
     fail("Receipt collision: output already exists.");
+  await assertNoActiveOwnerEvidence(location.dataDir);
   const state = await stateInfo(location.dataDir),
     listing = await enumerate(location.dataDir);
+  const extraPaths = [];
+  for (const name of ["owner.lease", "owner-lifecycle.json", "state.previous.json"]) {
+    const p = path.join(location.dataDir, name);
+    if (await noLinks(p, { allowMissing: true })) extraPaths.push(p);
+  }
   await nativeReparseCheck([
     location.dataDir,
     path.dirname(location.receipt),
     path.join(location.dataDir, "state.json"),
+    ...extraPaths,
     ...listing.targets.map((target) =>
       path.join(location.dataDir, target.path),
     ),
@@ -527,6 +587,7 @@ export async function applyPurge(options) {
   const adapter = options.processAdapter || productionProcessAdapter;
   let checked;
   try {
+    await assertNoActiveOwnerEvidence(location.dataDir);
     if (
       !(await adapter.validateEvidence(
         receipt.serviceExitEvidence,
@@ -609,6 +670,17 @@ export async function applyPurge(options) {
         fail("Unexpected sanitized-state temporary file.");
       await nativeReparseCheck([staleTemp]);
       await fs.unlink(staleTemp);
+    }
+    const previousStatePath = path.join(location.dataDir, "state.previous.json");
+    const previousStateStat = await noLinks(previousStatePath, {
+      allowMissing: true,
+    });
+    if (previousStateStat) {
+      if (!previousStateStat.isFile() || previousStateStat.nlink !== 1n) {
+        fail("state.previous.json must be a singly-linked regular file.");
+      }
+      await nativeReparseCheck([previousStatePath]);
+      await io.unlink(previousStatePath);
     }
     for (const target of receipt.targets) {
       const full = path.join(location.dataDir, ...target.path.split("/"));

@@ -28,6 +28,7 @@ try {
     "delayed-report",
     "navigation-during-report",
     "empty",
+    "recovery-notice",
     "failed-state",
     "failed-report",
     "missing-report",
@@ -67,6 +68,12 @@ try {
     let releaseState, releaseReport;
     const stateGate = new Promise((r) => (releaseState = r)),
       reportGate = new Promise((r) => (releaseReport = r));
+    let acknowledgeCount = 0;
+    await page.route("**/api/recovery/acknowledge", async (route) => {
+      acknowledgeCount++;
+      expect(route.request().headers()["x-reclaim-token"]).toBe(state.token);
+      await route.fulfill({ json: { ok: true, recoveryNotice: null } });
+    });
     await page.route("**/api/state", async (route) => {
       if (scenario === "delayed-state") await stateGate;
       await route.fulfill({
@@ -76,6 +83,23 @@ try {
             ? { error: "Service unavailable" }
             : {
                 ...state,
+                recoveryNotice:
+                  scenario === "recovery-notice" && acknowledgeCount === 0
+                    ? {
+                        required: true,
+                        reason:
+                          "Previous session exited unexpectedly before cleanup finished.",
+                        uncleanExit: true,
+                        unfinishedCleanups: [
+                          {
+                            id: "unfinished-1",
+                            path: path.join(root, "partial-cleanup"),
+                            status: "started",
+                            startedAt: "2026-12-15T10:00:00.000Z",
+                          },
+                        ],
+                      }
+                    : null,
                 scans: ["empty", "delayed-state"].includes(scenario)
                   ? []
                   : [summary],
@@ -197,7 +221,15 @@ try {
         await expect(
           page.getByRole("heading", { name: "Settings", exact: true }),
         ).toBeVisible();
+      } else if (scenario === "recovery-notice") {
+        const banner = page.getByRole("region", { name: "Recovery notice" });
+        await expect(banner).toBeVisible();
+        await expect(banner).toContainText("partial-cleanup");
       } else await expect(page.getByRole("alert")).toBeVisible();
+      await expect(page.locator(".topbar .read-only")).toHaveCount(0);
+      await expect(page.locator(".topbar")).not.toContainText(
+        "Read-only analysis",
+      );
       await expect(focusTarget).toBeFocused();
       const snapshots = await page.evaluate(() => window.navigationSnapshots);
       expect(snapshots.length).toBeGreaterThan(0);
@@ -226,6 +258,14 @@ try {
             path: `review/startup-empty-${size.width}.png`,
             fullPage: true,
           });
+      }
+      if (scenario === "recovery-notice") {
+        const banner = page.getByRole("region", { name: "Recovery notice" });
+        await banner
+          .getByRole("button", { name: "Review & acknowledge", exact: true })
+          .click();
+        await expect(banner).toHaveCount(0);
+        expect(acknowledgeCount).toBe(1);
       }
       await page
         .getByRole("button", { name: "Scan settings", exact: true })

@@ -25,6 +25,7 @@ async function fixture(t, routineProbe, routines, cleanupFactory) {
     id: scanId,
     root,
     completedAt: new Date().toISOString(),
+    totalBytes: 1400000000,
     directories: [
       { path: root, bytes: 1400000000, fileCount: 2, complete: true },
       { path: dist, bytes: 600000001, fileCount: 1, complete: true },
@@ -434,4 +435,72 @@ test("routine discovery holds global busy gates, detects settings changes and se
   assert.equal((await run).status, 409);
   await close;
   assert.equal(closed, true);
+});
+
+test("v1 presets on age-supporting routines adapt losslessly in memory, reject stale policyVersion runs, and keep raw v1 on unrelated saves", async (t) => {
+  const f = await fixture(t, undefined, {
+    schemaVersion: 1,
+    presets: {
+      "generated-output": {
+        routineId: "generated-output",
+        policyVersion: 1,
+        minimumBytes: 100,
+        minimumAgeDays: 7,
+        roots: [],
+      },
+    },
+  });
+  const statePath = path.join(f.dataDir, "state.json");
+  const diskBefore = await readFile(statePath, "utf8");
+  const catalog = await fetch(f.base + "/api/routines").then((r) => r.json());
+  assert.equal(catalog.presets["generated-output"].policyVersion, 2);
+  assert.equal(catalog.presets["generated-output"].minimumBytes, 100);
+  assert.ok(catalog.presetNotices["generated-output"]);
+  assert.equal(await readFile(statePath, "utf8"), diskBefore);
+
+  // Stale policyVersion: 1 on POST /api/routines/run must be rejected.
+  const staleRes = await f.post("routines/run", {
+    routineId: "generated-output",
+    scanId: f.scanId,
+    parameters: {
+      policyVersion: 1,
+      minimumBytes: 100,
+      minimumAgeDays: 7,
+      roots: [f.root],
+    },
+  });
+  assert.equal(staleRes.status, 400);
+
+  // Unrelated save preserves raw v1 preset on disk.
+  assert.equal(
+    (await f.post("settings", { exclusions: [] })).status,
+    200,
+  );
+  const diskAfterSettings = JSON.parse(await readFile(statePath, "utf8"));
+  assert.equal(
+    diskAfterSettings.routines.presets["generated-output"].policyVersion,
+    1,
+  );
+
+  // Running with adapted preset succeeds at policyVersion 2.
+  const runRes = await f.run("generated-output");
+  assert.equal(runRes.status, 200);
+  const run = await runRes.json();
+  assert.equal(run.policyVersion, 2);
+
+  // Explicit save updates disk to policyVersion 2 and clears presetNotice.
+  const savedRes = await f.post("routines/presets", {
+    routineId: "generated-output",
+    minimumBytes: 100,
+    minimumAgeDays: 7,
+    roots: [f.root],
+  });
+  assert.equal(savedRes.status, 200);
+  const updatedCatalog = await savedRes.json();
+  assert.equal(updatedCatalog.presetNotices["generated-output"], undefined);
+  const diskAfterPreset = JSON.parse(await readFile(statePath, "utf8"));
+  assert.equal(
+    diskAfterPreset.routines.presets["generated-output"].policyVersion,
+    2,
+  );
 });

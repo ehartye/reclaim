@@ -1,3 +1,10 @@
+import type {
+  CoverageEvidence,
+  FreshnessEvidence,
+  SizeEvidence,
+  ThresholdClassification,
+} from "./inventory-evidence.ts";
+
 export type RoutineMode = "in-app" | "guided" | "review-only";
 export type RoutineDefinition = {
   id: string;
@@ -44,6 +51,11 @@ export type RoutineCandidate = {
   recordedAt?: string;
   newestActivityAt?: number | null;
   ageState?: "off" | "unknown" | "possible-old" | "confirmed-old" | "recent";
+  sizeEvidence?: SizeEvidence;
+  coverage?: CoverageEvidence;
+  freshness?: FreshnessEvidence;
+  sourceInventoryAt?: string | null;
+  classification?: ThresholdClassification;
 };
 export type RoutineRun = {
   id: string;
@@ -59,6 +71,10 @@ export type RoutineRun = {
     checkedDirectories: number;
     errors: { path: string; reason: string }[];
   };
+  sizeEvidence?: SizeEvidence;
+  freshness?: FreshnessEvidence;
+  sourceInventoryAt?: string | null;
+  inventoryCoverage?: CoverageEvidence;
   notices: string[];
 };
 export const ROUTINE_DEFAULT_MINIMUM_BYTES = 500_000_000;

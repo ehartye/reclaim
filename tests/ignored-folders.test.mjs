@@ -25,11 +25,15 @@ async function fixture(t) {
   const report = (entries) => ({
     id: "fixture",
     root,
+    status: "completed",
     completedAt: new Date().toISOString(),
-    directories: entries.map(([relative, bytes]) => ({
+    directories: entries.map(([relative, bytes, extra]) => ({
       path: path.join(root, relative),
       bytes,
       fileCount: 1,
+      complete: true,
+      estimated: false,
+      ...extra,
     })),
     folderSizing: { estimated: true },
   });
@@ -205,4 +209,108 @@ test("Unreal Intermediate cleanup preserves inputs, rejects tracked output and i
     "source asset",
   );
   await assert.rejects(cleanup.prepare(path.join(root, "Build")), /recognized/);
+});
+
+test("uncertain below-threshold leads survive as unverified-lead review-only while measured exact-threshold is excluded", async (t) => {
+  const { root, put, report } = await fixture(t);
+  await put(
+    ".gitignore",
+    "dist/\nexact/\nsecret-data/\nlocal-excluded/\nglobal-excluded/\n",
+  );
+  await put(
+    "package.json",
+    JSON.stringify({ scripts: { build: "vite build" } }),
+  );
+  for (const relative of [
+    "dist/a",
+    "exact/a",
+    "secret-data/a",
+    "local-excluded/a",
+    "global-excluded/a",
+  ]) {
+    await put(relative);
+  }
+
+  // Measured exact-threshold is excluded, while below-threshold uncertain leads survive as review-only.
+  const exact = await findIgnoredFolders(
+    report([
+      ["dist", 20],
+      ["exact", 10],
+    ]),
+    10,
+  );
+  assert.deepEqual(
+    exact.targets.map((d) => path.basename(d.path)),
+    ["dist"],
+  );
+  assert.equal(exact.coverage.matchedCount, 1);
+  assert.equal(exact.coverage.unverifiedLeadCount, 0);
+
+  const uncertain = await findIgnoredFolders(
+    {
+      id: "uncertain-fixture",
+      root,
+      status: "partial",
+      completedAt: new Date().toISOString(),
+      directories: [
+        { path: path.join(root, "dist"), bytes: 20, fileCount: 1, complete: true, estimated: false },
+        { path: path.join(root, "exact"), bytes: 10, fileCount: 1, complete: true, estimated: false },
+        { path: path.join(root, "secret-data"), bytes: 5, fileCount: 1, complete: false, estimated: false },
+        { path: path.join(root, "local-excluded"), bytes: 8, fileCount: 1, complete: true, estimated: true },
+        { path: path.join(root, "global-excluded"), bytes: null, fileCount: 0, complete: false, estimated: false },
+      ],
+      folderSizing: { estimated: true },
+    },
+    10,
+  );
+  const uncertainByName = new Map(
+    uncertain.targets.map((d) => [path.basename(d.path), d]),
+  );
+  assert.equal(uncertainByName.has("exact"), false);
+  assert.equal(uncertainByName.get("dist").classification, "qualified-match");
+  assert.equal(uncertainByName.get("dist").cleanupSupported, true);
+  for (const leadName of ["secret-data", "local-excluded", "global-excluded"]) {
+    const lead = uncertainByName.get(leadName);
+    assert.ok(lead, `${leadName} below-threshold uncertain lead must survive`);
+    assert.equal(lead.classification, "unverified-lead");
+    assert.equal(lead.cleanupSupported, false);
+    assert.match(lead.reason, /Threshold unverified/);
+  }
+  assert.equal(uncertain.coverage.matchedCount, 1);
+  assert.equal(uncertain.coverage.unverifiedLeadCount, 3);
+
+  const indexed = await findIgnoredFolders(
+    {
+      indexMeta: {
+        scanId: "idx-scan",
+        root,
+        completedAt: new Date().toISOString(),
+        folderSizing: { estimated: true },
+      },
+      candidates: [
+        {
+          path: path.join(root, "dist"),
+          bytes: 20,
+          fileCount: 1,
+          complete: true,
+          estimated: false,
+          sizeEvidence: { kind: "measured", logicalBytes: 20, measuredAt: new Date().toISOString() },
+        },
+        {
+          path: path.join(root, "secret-data"),
+          bytes: 5,
+          fileCount: 1,
+          complete: false,
+          estimated: false,
+          sizeEvidence: { kind: "lower-bound", logicalBytes: 5, measuredAt: new Date().toISOString() },
+        },
+      ],
+      totalCandidateCount: 2,
+      truncated: false,
+    },
+    10,
+  );
+  assert.equal(indexed.scanId, "idx-scan");
+  assert.equal(indexed.coverage.matchedCount, 1);
+  assert.equal(indexed.coverage.unverifiedLeadCount, 1);
 });

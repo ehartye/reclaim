@@ -54,12 +54,20 @@ async function fixture(t) {
     randomUUID() + ".json",
     randomUUID() + ".json",
     "intelligence/" + randomUUID() + ".json",
+    "intelligence/" + randomUUID() + ".index.meta.json",
+    "intelligence/" + randomUUID() + ".index.ndjson",
     "intelligence/folders-" + "a".repeat(64) + ".json",
     "intelligence/measurements.json",
     "activation-before.json",
     "ignored-folder-review.json",
     "intelligence/measurements.json.tmp",
     "intelligence/" + randomUUID() + "." + randomUUID() + ".tmp",
+    "intelligence/" +
+      randomUUID() +
+      ".index.meta.json." +
+      randomUUID() +
+      ".tmp",
+    "intelligence/" + randomUUID() + ".index.ndjson." + randomUUID() + ".tmp",
   ];
   for (const name of names)
     await writeFile(path.join(dataDir, name), "REPORT_PAYLOAD_SECRET");
@@ -92,6 +100,30 @@ test("inventory is metadata-only and apply preserves settings, invalid presets, 
   const inventory = await api.inventory(f.options);
   assert.deepEqual(await snapshot(f.dataDir), before);
   assert.equal(inventory.targets.length, f.names.length);
+  assert.ok(
+    inventory.targets.some(
+      (t) => t.path.endsWith(".index.meta.json") && t.kind === "report-index",
+    ),
+  );
+  assert.ok(
+    inventory.targets.some(
+      (t) => t.path.endsWith(".index.ndjson") && t.kind === "report-index",
+    ),
+  );
+  assert.ok(
+    inventory.targets.some(
+      (t) =>
+        /\.index\.meta\.json\.[0-9a-f-]+\.tmp$/i.test(t.path) &&
+        t.kind === "derived-write-temporary",
+    ),
+  );
+  assert.ok(
+    inventory.targets.some(
+      (t) =>
+        /\.index\.ndjson\.[0-9a-f-]+\.tmp$/i.test(t.path) &&
+        t.kind === "derived-write-temporary",
+    ),
+  );
   assert.equal(inventory.status, "inventory");
   const text = await readFile(f.receipt, "utf8");
   for (const secret of [
@@ -562,4 +594,89 @@ test("purge refuses application-invalid preferences and malformed routine contai
       JSON.stringify(fields),
     );
   }
+});
+
+test("purge handles unique state temp files, removes stale state.previous.json, preserves clean owner markers, and refuses active owner", async (t) => {
+  const api = await load();
+  const f = await fixture(t);
+  await writeFile(
+    path.join(f.dataDir, `state.${randomUUID()}.tmp`),
+    "TEMP_SECRET",
+  );
+  await writeFile(
+    path.join(f.dataDir, `state.previous.${randomUUID()}.tmp`),
+    "TEMP_PREV_SECRET",
+  );
+  await writeFile(
+    path.join(f.dataDir, "state.previous.json"),
+    JSON.stringify({ ...f.state, scans: [{ id: randomUUID() }] }),
+  );
+  await writeFile(path.join(f.dataDir, "owner.lease"), "");
+  const cleanMarker = JSON.stringify({
+    schemaVersion: 1,
+    sessionId: randomUUID(),
+    state: "clean",
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    cleanupsActive: false,
+  });
+  await writeFile(path.join(f.dataDir, "owner-lifecycle.json"), cleanMarker);
+
+  const inv = await api.inventory(f.options);
+  assert.ok(
+    inv.targets.some((item) => item.kind === "state-write-temporary"),
+    "unique state temp files classified as state-write-temporary",
+  );
+  assert.equal(
+    inv.targets.some((item) =>
+      ["owner.lease", "owner-lifecycle.json", "state.previous.json"].includes(
+        item.path,
+      ),
+    ),
+    false,
+  );
+
+  const done = await api.applyPurge({
+    ...f.options,
+    exclusiveMaintenance: true,
+  });
+  assert.equal(done.status, "complete");
+  assert.equal(
+    await readFile(path.join(f.dataDir, "owner-lifecycle.json"), "utf8"),
+    cleanMarker,
+  );
+  assert.equal(await readFile(path.join(f.dataDir, "owner.lease"), "utf8"), "");
+  await assert.rejects(
+    readFile(path.join(f.dataDir, "state.previous.json"), "utf8"),
+    { code: "ENOENT" },
+  );
+
+  // Active lifecycle marker refuses inventory and apply
+  await writeFile(
+    path.join(f.dataDir, "owner-lifecycle.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      sessionId: randomUUID(),
+      state: "active",
+    }),
+  );
+  await unlink(f.receipt);
+  await assert.rejects(api.inventory(f.options), /active|uncertain|lifecycle/i);
+
+  // Live held owner.lease refuses inventory
+  const { createApp } = await import("../server/app.mjs");
+  const liveDir = await mkdtemp(path.join(tmpdir(), "reclaim-purge-live-"));
+  const liveApp = await createApp({ dataDir: liveDir });
+  t.after(async () => {
+    await liveApp.close();
+    await rm(liveDir, { recursive: true, force: true });
+  });
+  await assert.rejects(
+    api.inventory({
+      ...f.options,
+      dataDir: liveDir,
+      receipt: path.join(f.root, "live-receipt.json"),
+    }),
+    /active|held|lifecycle|lease/i,
+  );
 });

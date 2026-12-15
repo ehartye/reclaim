@@ -1,3 +1,4 @@
+import { isValidIsoDate } from "../shared/inventory-evidence.ts";
 import type { RoutineBatchRow } from "../shared/routine-batch.ts";
 import { preparationDeadline } from "../shared/routine-batch.ts";
 import type {
@@ -84,8 +85,16 @@ export function presentRoutineCandidate(
   candidate: RoutineCandidate,
 ) {
   const known = Object.hasOwn(routineCopies, definition.id);
+  const unverifiedLead =
+    candidate.classification === "unverified-lead" ||
+    (candidate.sizeEvidence
+      ? candidate.sizeEvidence.kind !== "measured"
+      : candidate.estimated === true ||
+        candidate.complete === false ||
+        candidate.logicalBytes === null);
   const eligibleForReview =
     known &&
+    !unverifiedLead &&
     definition.mode === "in-app" &&
     candidate.mode === "in-app" &&
     candidate.cleanupSupported === true &&
@@ -102,6 +111,7 @@ export function presentRoutineCandidate(
     eligibleForReview,
     qualifiedGuidance,
     reviewOnly,
+    unverifiedLead,
     kind: eligibleForReview
       ? ("cleanup" as const)
       : qualifiedGuidance
@@ -111,9 +121,18 @@ export function presentRoutineCandidate(
       ? "Review cleanup"
       : qualifiedGuidance
         ? "View guidance"
-        : "Review only",
+        : unverifiedLead
+          ? "Threshold unverified · Review only"
+          : "Review only",
     // Retain every word of the server's safety-critical restriction.
-    reason: candidate.blockedReason || (reviewOnly ? candidate.reason : null),
+    reason:
+      candidate.blockedReason ||
+      (unverifiedLead
+        ? candidate.reason ||
+          "Threshold unverified · Review only: refresh inventory in Fresh mode to measure size."
+        : reviewOnly
+          ? candidate.reason
+          : null),
   };
 }
 
@@ -174,6 +193,15 @@ export function presentRoutine(
       candidates.flatMap((item) => (item.reason ? [item.reason] : [])),
     ),
   ];
+  const thresholdCounts = {
+    qualifiedMatches: candidates.filter((item) => !item.unverifiedLead).length,
+    unverifiedLeads: candidates.filter((item) => item.unverifiedLead).length,
+  };
+  const sourceInventoryAt = isValidIsoDate(run?.sourceInventoryAt)
+    ? run!.sourceInventoryAt!
+    : isValidIsoDate(run?.freshness?.sourceInventoryAt)
+      ? run!.freshness!.sourceInventoryAt!
+      : null;
   const fresh =
     !!run &&
     typeof row.preparationDeadline === "number" &&
@@ -233,7 +261,7 @@ export function presentRoutine(
     action = setAction(
       "review-filters",
       "Review filters",
-      "No matches under saved filters.",
+      "No recorded matches under saved filters.",
     );
   } else if (counts.eligibleForReview) {
     action = setAction("review-folders", "Review folders");
@@ -274,6 +302,8 @@ export function presentRoutine(
     ...routineCopy(definition.id),
     action,
     counts,
+    thresholdCounts,
+    sourceInventoryAt,
     restrictions,
     fresh,
     availabilityReason,

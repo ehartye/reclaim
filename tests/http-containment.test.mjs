@@ -473,7 +473,6 @@ test("failed synchronous and asynchronous listen attempts await initialized-reso
 
 test("successful startup exposes the actual ephemeral loopback address and closes once", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "reclaim-http-ready-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
   const messages = [];
   const service = await startService({
     port: 0,
@@ -483,7 +482,10 @@ test("successful startup exposes the actual ephemeral loopback address and close
       error: (message) => messages.push(message),
     },
   });
-  t.after(() => service.close());
+  t.after(async () => {
+    await service.close();
+    await rm(directory, { recursive: true, force: true });
+  });
   const address = service.app.server.address();
   assert.equal(address.address, "127.0.0.1");
   assert.notEqual(address.port, 4318);

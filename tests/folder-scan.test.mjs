@@ -5,6 +5,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { scan } from "../server/scanner.mjs";
 import { inspectFolderFiles } from "../server/folder-scan.mjs";
+
 async function sized(file, size) {
   await mkdir(path.dirname(file), { recursive: true });
   const h = await open(file, "w");
@@ -14,6 +15,15 @@ async function sized(file, size) {
     await h.close();
   }
 }
+
+const cacheFromScan = (result, records = result.directories) => ({
+  version: 2,
+  policyKey: result.policyKey,
+  volumeId: result.volumeId,
+  rootDirId: result.rootDirId,
+  records,
+});
+
 test("folder totals scan includes every nested folder strictly over500MB without individual file records or file cap", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "reclaim-folder-é-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -32,6 +42,11 @@ test("folder totals scan includes every nested folder strictly over500MB without
     maxFiles: 1,
   });
   assert.equal(result.status, "completed");
+  assert.equal(result.lifecycle, "completed");
+  assert.equal(result.coverage.status, "complete");
+  assert.equal(result.freshness.kind, "fresh");
+  assert.equal(result.sizeEvidence.kind, "measured");
+  assert.equal(result.options.folderScanMode, "fresh");
   assert.equal("files" in result, false);
   assert.equal(result.fileCount, 6);
   assert.equal(result.totalBytes, 1100000100);
@@ -51,6 +66,7 @@ test("folder totals scan includes every nested folder strictly over500MB without
   assert.equal("findings" in result, false);
   assert.equal(result.folderSizing.basis, "logical-file-entries");
 });
+
 test("folder totals honor exclusions and junction boundaries with explicit incomplete coverage", async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), "reclaim-folder-scope-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
@@ -71,11 +87,25 @@ test("folder totals honor exclusions and junction boundaries with explicit incom
   });
   assert.equal(result.totalBytes, 100);
   assert.equal(result.status, "partial");
+  assert.equal(result.lifecycle, "completed");
+  assert.equal(result.coverage.status, "complete");
+  assert.equal(result.coverage.omissions.policyExcluded, 2);
+  assert.equal(result.sizeEvidence.kind, "lower-bound");
+  assert.equal(
+    result.directories.find((d) => d.path === root).sizeEvidence.kind,
+    "lower-bound",
+  );
+  assert.equal(
+    result.directories.find((d) => d.path === path.join(root, "keep"))
+      .sizeEvidence.kind,
+    "measured",
+  );
   assert(result.skipped.some((s) => s.path.endsWith("exclude")));
   assert(result.skipped.some((s) => s.path.endsWith("linked")));
   assert.equal(result.folderSizing.scopeComplete, false);
   assert(!result.directories.some((d) => d.path.includes("outside")));
 });
+
 test("cancelled folder totals remain an explicit incomplete result", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "reclaim-folder-cancel-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -87,6 +117,8 @@ test("cancelled folder totals remain an explicit incomplete result", async (t) =
     { signal: controller.signal },
   );
   assert.equal(result.status, "cancelled");
+  assert.equal(result.lifecycle, "cancelled");
+  assert.equal(result.coverage.status, "partial");
   assert.equal(result.folderSizing.scopeComplete, false);
   assert.equal("files" in result, false);
 });
@@ -110,7 +142,7 @@ test("folder totals count hardlinked names and ignore the former directory cap",
   assert(!result.notices.some((n) => /limit/i.test(n)));
 });
 
-test("quick scan skips descendants of complete cached small branches and fresh mode recounts them", async (t) => {
+test("cached scan skips descendants of complete cached small branches and fresh default recounts them", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "reclaim-folder-prune-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const small = path.join(root, "small"),
@@ -124,53 +156,65 @@ test("quick scan skips descendants of complete cached small branches and fresh m
     folderScanMode: "fresh",
   });
   assert(first.directories.find((d) => d.path === small).complete);
+  assert(first.volumeId);
+  assert(first.rootDirId);
+
   const second = await scan(
-    { root, operation: "folder-sizes", folderMinBytes: 100 },
-    { folderCache: first.directories },
+    { root, operation: "folder-sizes", folderMinBytes: 100, folderScanMode: "cached" },
+    { folderCache: cacheFromScan(first) },
   );
   assert(second.folderSizing.cachedBranchCount > 0);
   assert(second.folderSizing.prunedDirectoryCount > 0);
   assert(second.folderSizing.visitedDirectoryCount < first.directoryCount);
   assert.equal(second.folderSizing.estimated, true);
+  assert.equal(second.sizeEvidence.kind, "cached");
   assert.equal(second.totalBytes, 1010);
   assert.equal(
     second.directories.find((d) => d.path === root).directoryCount,
     first.directoryCount,
   );
+
   const cancel = new AbortController();
   const interrupted = await scan(
-    { root, operation: "folder-sizes", folderMinBytes: 5000 },
+    { root, operation: "folder-sizes", folderMinBytes: 5000, folderScanMode: "cached" },
     {
-      folderCache: first.directories,
+      folderCache: cacheFromScan(first),
       signal: cancel.signal,
       onProgress: () => cancel.abort(),
     },
   );
   assert.equal(interrupted.folderSizing.estimated, true);
   assert.equal(interrupted.status, "cancelled");
+  assert.equal(interrupted.lifecycle, "cancelled");
   assert(!second.directories.some((d) => d.path === deep));
+
   await sized(path.join(deep, "data"), 2000);
   const quick = await scan(
-    { root, operation: "folder-sizes", folderMinBytes: 100 },
-    { folderCache: first.directories },
+    { root, operation: "folder-sizes", folderMinBytes: 100, folderScanMode: "quick" },
+    { folderCache: cacheFromScan(first) },
   );
   assert.equal(quick.folderSizing.estimated, true);
-  const fresh = await scan(
+  assert.equal(quick.totalBytes, 1010);
+
+  // Omitted folderScanMode defaults to fresh and recounts growth
+  const defaultFresh = await scan(
     {
       root,
       operation: "folder-sizes",
       folderMinBytes: 100,
-      folderScanMode: "fresh",
     },
-    { folderCache: first.directories },
+    { folderCache: cacheFromScan(first) },
   );
-  assert.equal(fresh.totalBytes, 3000);
-  assert.equal(fresh.folderSizing.cachedBranchCount, 0);
-  assert.equal(fresh.folderSizing.estimated, false);
+  assert.equal(defaultFresh.options.folderScanMode, "fresh");
+  assert.equal(defaultFresh.totalBytes, 3000);
+  assert.equal(defaultFresh.folderSizing.cachedBranchCount, 0);
+  assert.equal(defaultFresh.folderSizing.estimated, false);
+  assert.equal(defaultFresh.sizeEvidence.kind, "measured");
+
   const partial = first.directories.map((d) => ({ ...d, complete: false }));
   const conservative = await scan(
-    { root, operation: "folder-sizes", folderMinBytes: 100 },
-    { folderCache: partial },
+    { root, operation: "folder-sizes", folderMinBytes: 100, folderScanMode: "cached" },
+    { folderCache: cacheFromScan(first, partial) },
   );
   assert.equal(conservative.totalBytes, 3000);
   assert.equal(conservative.folderSizing.cachedBranchCount, 0);
@@ -197,6 +241,7 @@ test("on-demand files inspect nested branches, paginate and honor absolute exclu
     /exclu/i,
   );
 });
+
 test("changed small-folder entries invalidate pruning and a gitfile is a worktree hint", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "reclaim-folder-hints-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -209,8 +254,8 @@ test("changed small-folder entries invalidate pruning and a gitfile is a worktre
   });
   await sized(path.join(root, "small", ".git"), 500);
   const next = await scan(
-    { root, operation: "folder-sizes", folderMinBytes: 100 },
-    { folderCache: first.directories },
+    { root, operation: "folder-sizes", folderMinBytes: 100, folderScanMode: "cached" },
+    { folderCache: cacheFromScan(first) },
   );
   assert.equal(next.totalBytes, 1510);
   assert.equal(
@@ -219,6 +264,7 @@ test("changed small-folder entries invalidate pruning and a gitfile is a worktre
     true,
   );
 });
+
 test("an in-flight native folder scan cancels without claiming complete coverage", async (t) => {
   const root = await mkdtemp(
     path.join(tmpdir(), "reclaim-folder-active-cancel-"),
@@ -239,8 +285,10 @@ test("an in-flight native folder scan cancels without claiming complete coverage
   );
   assert(progress);
   assert.equal(result.status, "cancelled");
+  assert.equal(result.lifecycle, "cancelled");
   assert.equal(result.folderSizing.scopeComplete, false);
 });
+
 test("folder scan rejects a linked ancestor even with a regular selected leaf", async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), "reclaim-folder-ancestor-"));
   t.after(() => rm(temp, { recursive: true, force: true }));

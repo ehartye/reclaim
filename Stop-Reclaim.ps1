@@ -9,4 +9,8 @@ $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Sto
 $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)"
 if ($process.Name -ne 'node.exe' -or $process.CommandLine -notmatch 'server[/\\]index\.mjs') { throw 'The process does not match Reclaim. No process was stopped.' }
 Invoke-RestMethod "http://127.0.0.1:$port/api/shutdown" -Method Post -ContentType 'application/json' -Headers @{ 'X-Reclaim-Token' = $state.token } -Body '{}' | Out-Null
+for ($attempt=0; $attempt -lt 50; $attempt++) {
+  if (!(Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 100
+}
 Write-Host 'Reclaim stopped.'

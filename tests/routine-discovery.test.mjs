@@ -204,16 +204,57 @@ test("protected, linked, missing and excluded scopes cannot grant cleanup and bu
   assert.equal(limited.candidates.length, 0);
 });
 
-test("age remains a hint and unmeasured typed discovery cannot claim threshold eligibility", async (t) => {
-  const { settings, run } = await fixture(t);
+test("age remains annotation-only without filtering or blocking and unmeasured typed discovery cannot claim threshold eligibility", async (t) => {
+  const { root, settings, run } = await fixture(t);
+  const recent = await run({
+    parameters: { minimumBytes: 10, minimumAgeDays: 365 },
+  });
+  assert.equal(recent.candidates.length, 1);
+  assert.equal(recent.candidates[0].ageState, "recent");
+  assert.equal(recent.candidates[0].mode, "in-app");
+  assert.equal(recent.candidates[0].cleanupSupported, true);
+  assert.ok(recent.notices.some((n) => /age hint only/i.test(n)));
   const future = Date.UTC(2100, 0, 1);
   const hinted = await run({
     parameters: { minimumBytes: 10, minimumAgeDays: 0 },
     now: () => future,
   });
   assert.equal(hinted.candidates[0].ageState, "possible-old");
-  assert.equal(hinted.candidates[0].cleanupSupported, false);
-  assert.match(hinted.candidates[0].reason, /age hint/);
+  assert.equal(hinted.candidates[0].mode, "in-app");
+  assert.equal(hinted.candidates[0].cleanupSupported, true);
+  assert.ok(hinted.notices.some((n) => /age hint only/i.test(n)));
+  const indexed = await discoverRoutine({
+    routineId: "generated-output",
+    parameters: { minimumBytes: 10 },
+    indexMeta: {
+      scanId: "idx-1",
+      root,
+      completedAt: "2026-01-01T00:00:00Z",
+      options: { exclusions: [], skipCloud: true },
+      folderSizing: { estimated: false },
+    },
+    scopedRows: [
+      {
+        path: path.join(root, "app/dist"),
+        bytes: 20,
+        fileCount: 1,
+        complete: true,
+        estimated: false,
+        measuredAt: "2026-01-01T00:00:00Z",
+        hasGitFile: false,
+        sizeEvidence: {
+          kind: "measured",
+          logicalBytes: 20,
+          measuredAt: "2026-01-01T00:00:00Z",
+        },
+      },
+    ],
+    settings,
+  });
+  assert.equal(indexed.scanId, "idx-1");
+  assert.equal(indexed.candidates.length, 1);
+  assert.equal(indexed.candidates[0].cleanupSupported, true);
+  assert.equal(indexed.candidates[0].classification, "qualified-match");
   const unknown = await run({ report: undefined });
   assert.equal(unknown.candidates.length, 1);
   assert.equal(unknown.candidates[0].logicalBytes, null);
@@ -260,7 +301,7 @@ test("containing scopes preserve excluded descendants, including unenumerated na
       revalidateRoutineCandidate(result, candidate.id, {
         settings: options.settings || settings,
       }),
-      /excluded or protected/,
+      /excluded or protected|guided caches/,
     );
   }
 });

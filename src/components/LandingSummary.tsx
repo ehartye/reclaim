@@ -64,10 +64,31 @@ function statusTone(status: string): string {
   return "neutral";
 }
 
+function isUnverifiedThresholdCandidate(
+  candidate: PersistedRoutineCandidate | RoutineCandidate,
+): boolean {
+  const withEvidence = candidate as RoutineCandidate;
+  return (
+    withEvidence.classification === "unverified-lead" ||
+    (withEvidence.sizeEvidence
+      ? withEvidence.sizeEvidence.kind !== "measured"
+      : Boolean(candidate.estimated) ||
+        candidate.complete === false ||
+        candidate.logicalBytes === null)
+  );
+}
+
 function candidateModeLabel(
   routineId: string,
   candidate: PersistedRoutineCandidate | RoutineCandidate,
 ): { text: string; tone: string; eligibleInApp: boolean } {
+  if (isUnverifiedThresholdCandidate(candidate)) {
+    return {
+      text: "Threshold unverified · Review only",
+      tone: "review-only",
+      eligibleInApp: false,
+    };
+  }
   if (
     IN_APP_ROUTINES.has(routineId) &&
     candidate.mode === "in-app" &&
@@ -1049,6 +1070,7 @@ export function LandingSummary({
                                   </p>
                                   {liveFresh &&
                                     modeInfo.eligibleInApp &&
+                                    !isUnverifiedThresholdCandidate(candidate) &&
                                     liveCandidateId && (
                                       <div className="landing-candidate-actions">
                                         <button

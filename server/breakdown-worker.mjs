@@ -1,6 +1,7 @@
-import { isMainThread, parentPort, workerData, Worker } from "node:worker_threads";
+import { spawn } from "node:child_process";
 import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildSpaceBreakdown,
   isPathWithin,
@@ -729,12 +730,16 @@ export async function generateSpaceBreakdownFromFile({
   return breakdown;
 }
 
+const BREAKDOWN_WORKER_PATH = fileURLToPath(
+  new URL("./breakdown-worker.mjs", import.meta.url),
+);
+const WORKER_OLD_SPACE_ARG = "--max-old-space-size=160";
+
 /**
- * Starts a breakdown worker thread for M2 (`server/app.mjs`).
- * workerData: { dataDir, scanId, filePath?, streamThresholdBytes? }
- * parentPort messages:
- *   - { type: "done", breakdown }
- *   - { type: "error", code: "NOT_FOUND" | "UNREADABLE_REPORT" | "UNSUPPORTED_REPORT" | "BREAKDOWN_FAILED", error }
+ * Starts an isolated breakdown child worker process.
+ * Framed NDJSON on stdin/stdout:
+ *   request -> { dataDir, scanId, filePath?, streamThresholdBytes? }
+ *   response -> { type: "done", breakdown } | { type: "error", code, error }
  * Returns { promise, terminate } so closeApp() can terminate and await workers cleanly.
  */
 export function startBreakdownWorker({
@@ -742,82 +747,281 @@ export function startBreakdownWorker({
   scanId,
   filePath,
   streamThresholdBytes,
+  owner,
 }) {
-  const worker = new Worker(new URL("./breakdown-worker.mjs", import.meta.url), {
-    workerData: {
-      dataDir,
-      scanId,
-      ...(filePath ? { filePath } : {}),
-      ...(streamThresholdBytes !== undefined ? { streamThresholdBytes } : {}),
-    },
-    execArgv: [],
-  });
-
   let terminated = false;
+  let activeChild = null;
+  let settleReject = null;
+  let runPromise = Promise.resolve();
+
+  const spawnChild = async () => {
+    if (owner?.spawnOwnedChild) {
+      return await owner.spawnOwnedChild(BREAKDOWN_WORKER_PATH, ["--worker"], {
+        execArgv: [WORKER_OLD_SPACE_ARG],
+      });
+    }
+    const child = spawn(
+      process.execPath,
+      [WORKER_OLD_SPACE_ARG, BREAKDOWN_WORKER_PATH, "--worker"],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    let exited = false;
+    const exitPromise = new Promise((resolve) => {
+      child.once("exit", (code, signal) => {
+        exited = true;
+        resolve({ code, signal });
+      });
+      child.once("error", () => {
+        exited = true;
+        resolve({ code: 1, signal: null });
+      });
+    });
+    return {
+      get pid() {
+        return child.pid;
+      },
+      get exited() {
+        return exited;
+      },
+      stdin: child.stdin,
+      stdout: child.stdout,
+      stderr: child.stderr,
+      exitPromise,
+      kill(sig) {
+        try {
+          return child.kill(sig);
+        } catch {
+          return false;
+        }
+      },
+    };
+  };
+
   const promise = new Promise((resolve, reject) => {
     let settled = false;
-    worker.on("message", (message) => {
-      if (message?.type === "done") {
-        settled = true;
-        resolve(message.breakdown);
-      } else if (message?.type === "error") {
-        settled = true;
-        reject(
+    settleReject = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const settleResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    runPromise = (async () => {
+      let child;
+      try {
+        child = await spawnChild();
+        activeChild = child;
+      } catch (error) {
+        settleReject(
           workerError(
-            message.code || "BREAKDOWN_FAILED",
-            message.error || "Space breakdown generation failed.",
+            terminated ? "ABORTED" : error?.code || "BREAKDOWN_FAILED",
+            terminated
+              ? "Space breakdown worker terminated."
+              : error?.message || "Space breakdown worker failed to start.",
+          ),
+        );
+        return;
+      }
+
+      if (terminated) {
+        try {
+          child.stdin?.write?.(JSON.stringify({ type: "abort" }) + "\n");
+        } catch {}
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        await child.exitPromise.catch(() => {});
+        settleReject(
+          workerError("ABORTED", "Space breakdown worker terminated."),
+        );
+        return;
+      }
+
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        let nl;
+        while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
+          const line = stdoutBuf.slice(0, nl).replace(/\r$/, "");
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line.trim()) continue;
+          let message;
+          try {
+            message = JSON.parse(line);
+          } catch {
+            settleReject(
+              workerError(
+                "BREAKDOWN_FAILED",
+                "Breakdown worker emitted invalid response.",
+              ),
+            );
+            try {
+              child.kill("SIGTERM");
+            } catch {}
+            return;
+          }
+          if (message?.type === "done") {
+            settleResolve(message.breakdown);
+            return;
+          }
+          if (message?.type === "error") {
+            settleReject(
+              workerError(
+                message.code || "BREAKDOWN_FAILED",
+                message.error || "Space breakdown generation failed.",
+              ),
+            );
+            return;
+          }
+        }
+      });
+
+      child.stderr.on("data", (chunk) => {
+        if (stderrBuf.length < 4096) {
+          stderrBuf += chunk
+            .toString("utf8")
+            .slice(0, 4096 - stderrBuf.length);
+        }
+      });
+      child.stdin.on("error", () => {});
+      child.stdout.on("error", () => {});
+
+      const requestPayload = {
+        dataDir,
+        scanId,
+        ...(filePath ? { filePath } : {}),
+        ...(streamThresholdBytes !== undefined ? { streamThresholdBytes } : {}),
+      };
+      try {
+        child.stdin.write(JSON.stringify(requestPayload) + "\n");
+      } catch {}
+
+      const { code } = await child.exitPromise.catch(() => ({ code: 1 }));
+      if (!settled) {
+        settleReject(
+          workerError(
+            terminated ? "ABORTED" : "BREAKDOWN_FAILED",
+            terminated
+              ? "Space breakdown worker terminated."
+              : stderrBuf.trim() ||
+                `Breakdown worker exited before completing (${code}).`,
           ),
         );
       }
-    });
-    worker.on("error", (error) => {
-      if (settled) return;
-      settled = true;
-      reject(
-        workerError(
-          error?.code || "BREAKDOWN_FAILED",
-          error?.message || "Space breakdown worker failed.",
-        ),
-      );
-    });
-    worker.on("exit", (code) => {
-      if (settled) return;
-      settled = true;
-      reject(
-        workerError(
-          terminated ? "ABORTED" : "BREAKDOWN_FAILED",
-          terminated
-            ? "Space breakdown worker terminated."
-            : `Breakdown worker exited before completing (${code}).`,
-        ),
-      );
-    });
+    })();
   });
 
   const terminate = async () => {
     terminated = true;
-    await worker.terminate();
+    if (activeChild && !activeChild.exited) {
+      try {
+        activeChild.stdin?.write?.(JSON.stringify({ type: "abort" }) + "\n");
+      } catch {}
+      try {
+        activeChild.kill("SIGTERM");
+      } catch {}
+    }
+    await runPromise;
+    settleReject?.(
+      workerError("ABORTED", "Space breakdown worker terminated."),
+    );
   };
 
   return { promise, terminate };
 }
 
-if (!isMainThread && parentPort && workerData) {
+function writeStdoutFrame(frame) {
+  const line = JSON.stringify(frame) + "\n";
+  return new Promise((resolve) => {
+    process.stdout.write(line, "utf8", () => resolve());
+  });
+}
+
+async function runCliBreakdownWorker() {
+  process.stdout.on("error", () => {});
+  process.stdin.on("error", () => {});
+
+  const request = await new Promise((resolve, reject) => {
+    let buf = "";
+    let resolved = false;
+    process.stdin.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, "");
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          if (!resolved) {
+            resolved = true;
+            reject(
+              workerError("BREAKDOWN_FAILED", "Invalid worker command."),
+            );
+          }
+          return;
+        }
+        if (msg.type === "abort") {
+          continue;
+        }
+        if (!resolved) {
+          resolved = true;
+          resolve(msg);
+        }
+      }
+    });
+    process.stdin.once("end", () => {
+      if (!resolved) {
+        resolved = true;
+        reject(workerError("BREAKDOWN_FAILED", "No worker command received."));
+      }
+    });
+  }).catch(async (error) => {
+    await writeStdoutFrame({
+      type: "error",
+      code: error?.code || "BREAKDOWN_FAILED",
+      error: error?.message || "Space breakdown generation failed.",
+    });
+    return null;
+  });
+
+  if (!request) {
+    process.stdin.destroy();
+    return;
+  }
+
   try {
     const breakdown = await generateSpaceBreakdownFromFile({
-      dataDir: workerData.dataDir,
-      scanId: workerData.scanId,
-      filePath: workerData.filePath,
-      streamThresholdBytes: workerData.streamThresholdBytes,
+      dataDir: request.dataDir,
+      scanId: request.scanId,
+      filePath: request.filePath,
+      streamThresholdBytes: request.streamThresholdBytes,
     });
-    parentPort.postMessage({ type: "done", breakdown });
+    await writeStdoutFrame({ type: "done", breakdown });
   } catch (error) {
-    parentPort.postMessage({
+    await writeStdoutFrame({
       type: "error",
       code: error?.code || "BREAKDOWN_FAILED",
       error: error?.message || "Space breakdown generation failed.",
     });
   } finally {
-    parentPort.close();
+    process.stdin.destroy();
   }
+}
+
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  await runCliBreakdownWorker();
 }

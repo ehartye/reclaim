@@ -114,10 +114,176 @@ try {
   await expect(dialog.locator(".coverage-group[open]")).toHaveCount(1);
   await page.keyboard.press("Enter");
   await expect(dialog.locator(".coverage-group[open]")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Close coverage", exact: true }).click();
+
+  // Verify healthy cached/policy-excluded vs cancelled vs failed banners are distinct.
+  const variants = [
+    {
+      id: "policy-excluded-fixture",
+      report: {
+        ...fixture,
+        id: "policy-excluded-fixture",
+        status: "completed",
+        lifecycle: "completed",
+        errors: [],
+        notices: [],
+        skipped: [{ path: "C:\\excluded", reason: "Your exclusion" }],
+        folderSizing: { ...fixture.folderSizing, scopeComplete: true },
+        coverage: {
+          status: "complete",
+          omissions: {
+            policyExcluded: 1,
+            protected: 0,
+            unavailable: 0,
+            changed: 0,
+            limited: 0,
+          },
+          details: [],
+          omittedDetailCount: 0,
+        },
+        sizeEvidence: {
+          kind: "lower-bound",
+          logicalBytes: 0,
+          measuredAt: "2026-01-01T00:01:00Z",
+        },
+      },
+      expectedClass: "alert info",
+      expectedText: "Results available.",
+    },
+    {
+      id: "clean-cached-fixture",
+      report: {
+        ...fixture,
+        id: "clean-cached-fixture",
+        status: "partial",
+        lifecycle: "completed",
+        errors: [],
+        skipped: [],
+        notices: [],
+        folderSizing: {
+          ...fixture.folderSizing,
+          scopeComplete: false,
+          estimated: true,
+          cachedBranchCount: 2,
+          prunedDirectoryCount: 4,
+        },
+        coverage: {
+          status: "partial",
+          omissions: {
+            policyExcluded: 0,
+            protected: 0,
+            unavailable: 0,
+            changed: 0,
+            limited: 2,
+          },
+          details: [],
+          omittedDetailCount: 0,
+        },
+        sizeEvidence: {
+          kind: "cached",
+          logicalBytes: 0,
+          measuredAt: "2026-01-01T00:01:00Z",
+        },
+      },
+      expectedClass: "alert info",
+      expectedText: "Results available.",
+    },
+    {
+      id: "cancelled-fixture",
+      report: {
+        ...fixture,
+        id: "cancelled-fixture",
+        status: "cancelled",
+        lifecycle: "cancelled",
+        errors: [],
+        skipped: [],
+        notices: [],
+        coverage: {
+          status: "partial",
+          omissions: {
+            policyExcluded: 0,
+            protected: 0,
+            unavailable: 0,
+            changed: 0,
+            limited: 1,
+          },
+          details: [],
+          omittedDetailCount: 0,
+        },
+      },
+      expectedClass: "alert",
+      expectedText: "Stopped.",
+    },
+    {
+      id: "failed-fixture",
+      report: {
+        ...fixture,
+        id: "failed-fixture",
+        status: "failed",
+        lifecycle: "failed",
+        errors: [{ path: "C:\\", reason: "Root unavailable" }],
+        skipped: [],
+        notices: [],
+        coverage: {
+          status: "unknown",
+          omissions: {
+            policyExcluded: 0,
+            protected: 0,
+            unavailable: 1,
+            changed: 0,
+            limited: 0,
+          },
+          details: [],
+          omittedDetailCount: 0,
+        },
+      },
+      expectedClass: "alert error",
+      expectedText: "Failed.",
+    },
+  ];
+  for (const variant of variants) {
+    await page.unroute("**/api/**");
+    await page.route("**/api/**", async (route) => {
+      const request = route.request();
+      const pathname = new URL(request.url()).pathname;
+      if (request.method() !== "GET") {
+        mutations.push(pathname);
+        return route.abort();
+      }
+      if (pathname === "/api/state") {
+        return route.fulfill({
+          json: {
+            ...state,
+            scans: [
+              {
+                ...variant.report,
+                operation: "folder-sizes",
+                hasBreakdown: false,
+              },
+            ],
+          },
+        });
+      }
+      if (pathname === `/api/scans/${variant.id}`) {
+        return route.fulfill({ json: variant.report });
+      }
+      return route.continue();
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "Folders", exact: true }).click();
+    const banner = page.locator("main > .alert").first();
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText(variant.expectedText);
+    const cls = await banner.getAttribute("class");
+    expect(cls).toContain(variant.expectedClass);
+    if (variant.id !== "failed-fixture") {
+      expect(cls).not.toContain("error");
+    }
+  }
   expect(mutations).toEqual([]);
   expect(errors).toEqual([]);
   console.log(
-    "Coverage browser passed: 1000 collapsed samples, 3 visible issues, desktop/mobile, keyboard, axe and zero mutations.",
+    "Coverage browser passed: 1000 collapsed samples, 3 visible issues, distinct cached/excluded/cancelled/failed banners, desktop/mobile, keyboard, axe and zero mutations.",
   );
 } finally {
   await browser.close();

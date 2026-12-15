@@ -208,10 +208,73 @@ test("changed/invalid stored presets retain only correctable parameters, never b
     minimumBytes: 123,
   });
   assert.equal(corrected.presets["generated-output"].minimumBytes, 123);
+  assert.equal(corrected.presets["generated-output"].policyVersion, 2);
   assert.equal(
     Object.hasOwn(corrected.invalidPresets, "generated-output"),
     false,
   );
   assert(Object.hasOwn(corrected.invalidPresets, "npm-cache"));
   assert.equal(stored.presets["generated-output"].policyVersion, 99);
+});
+
+test("age-supporting routines bump to policyVersion 2 and adapt v1 presets losslessly in memory", () => {
+  for (const def of routineDefinitions) {
+    assert.equal(def.policyVersion, def.scope === "project" ? 2 : 1, def.id);
+  }
+  const storedV1 = {
+    schemaVersion: 1,
+    presets: {
+      "generated-output": {
+        routineId: "generated-output",
+        policyVersion: 1,
+        minimumBytes: 250000000,
+        minimumAgeDays: 14,
+        roots: [],
+      },
+      "engine-imports": {
+        routineId: "engine-imports",
+        policyVersion: 1,
+        minimumBytes: -5,
+        minimumAgeDays: null,
+        roots: [],
+      },
+      "npm-cache": {
+        routineId: "npm-cache",
+        policyVersion: 2,
+        minimumBytes: 100,
+        minimumAgeDays: null,
+        roots: [],
+      },
+    },
+  };
+  const snapshot = structuredClone(storedV1);
+  const loaded = loadRoutinePresets(storedV1);
+  assert.deepEqual(storedV1, snapshot, "loadRoutinePresets must not mutate stored input");
+  assert.equal(loaded.presets["generated-output"].policyVersion, 2);
+  assert.equal(loaded.presets["generated-output"].minimumBytes, 250000000);
+  assert.equal(loaded.presets["generated-output"].minimumAgeDays, 14);
+  assert.equal(loaded.rawPresets["generated-output"].policyVersion, 1);
+  assert.ok(loaded.presetNotices["generated-output"]);
+  assert.ok(loaded.invalidPresets["engine-imports"]);
+  assert.ok(loaded.invalidPresets["npm-cache"]);
+
+  // Saving an unrelated preset preserves raw v1 payload and notice for untouched routines.
+  const afterNpmSave = saveRoutinePreset(loaded, {
+    routineId: "npm-cache",
+    minimumBytes: 100,
+  });
+  assert.equal(afterNpmSave.rawPresets["generated-output"].policyVersion, 1);
+  assert.equal(afterNpmSave.presets["generated-output"].policyVersion, 2);
+  assert.ok(afterNpmSave.presetNotices["generated-output"]);
+  assert.equal(afterNpmSave.presets["npm-cache"].policyVersion, 1);
+
+  // Explicit save of the bumped routine updates rawPresets to v2 and clears its notice.
+  const afterGenSave = saveRoutinePreset(afterNpmSave, {
+    routineId: "generated-output",
+    minimumBytes: 250000000,
+    minimumAgeDays: 14,
+  });
+  assert.equal(afterGenSave.rawPresets["generated-output"].policyVersion, 2);
+  assert.equal(afterGenSave.presets["generated-output"].policyVersion, 2);
+  assert.equal(afterGenSave.presetNotices["generated-output"], undefined);
 });

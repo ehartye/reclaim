@@ -59,7 +59,11 @@ test("saved filesystem-root folder report is not double counted in API or CSV an
   const dataDir = await mkdtemp(
     path.join(tmpdir(), "reclaim-root-accounting-"),
   );
-  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let app = null;
+  t.after(async () => {
+    await app?.close().catch(() => {});
+    await rm(dataDir, { recursive: true, force: true });
+  });
   const id = randomUUID(),
     root = path.parse(path.resolve(".")).root,
     child = path.join(root, "data");
@@ -95,13 +99,14 @@ test("saved filesystem-root folder report is not double counted in API or CSV an
   await writeFile(
     path.join(dataDir, "state.json"),
     JSON.stringify({
+      settings: {},
+      cleanups: [],
       scans: [
         { id, root, totalBytes: report.totalBytes, operation: "folder-sizes" },
       ],
     }),
   );
-  const app = await createApp({ dataDir });
-  t.after(() => app.close());
+  app = await createApp({ dataDir });
   await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${app.server.address().port}/api/scans/${id}`;
   const response = await fetch(base).then((r) => r.json());

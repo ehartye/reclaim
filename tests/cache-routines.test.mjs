@@ -198,6 +198,8 @@ test("AC2: arbitrary submitted paths and copied candidate evidence cannot author
     report: f.report,
     settings: f.settings,
   });
+  assert.equal(run.policyVersion, 2);
+  assert.equal(run.sourceInventoryAt, "2026-10-01T00:00:00Z");
   assert.deepEqual(
     run.candidates.map((candidate) => candidate.path),
     [f.output],
