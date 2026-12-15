@@ -15,14 +15,16 @@ import { scan } from "../server/scanner.mjs";
 
 async function fixture(t) {
   const dir = await mkdtemp(path.join(tmpdir(), "reclaim-current-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const root = path.join(dir, "project"),
     dataDir = path.join(dir, "data");
   await mkdir(root);
   await writeFile(path.join(root, "file.txt"), "current");
   const app = await createApp({ dataDir });
   app.state.settings.developmentRoots = [root];
-  t.after(() => app.close());
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const get = async (route) => fetch(base + route);
@@ -64,7 +66,12 @@ test("retired endpoints and explicit operations cannot schedule work or mutate s
   ])
     assert.equal((await post("/api/cleanup/prepare", body)).status, 400);
   assert.equal(JSON.stringify(app.state), before);
-  assert.deepEqual(await readdir(dataDir), []);
+  assert.deepEqual(
+    (await readdir(dataDir)).filter(
+      (name) => name !== "owner.lease" && name !== "owner-lifecycle.json",
+    ),
+    [],
+  );
   assert.equal((await (await get("/api/state")).json()).job, null);
 });
 

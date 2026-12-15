@@ -10,6 +10,7 @@ export type RoutineBatchCatalog = {
   definitions: RoutineDefinition[];
   presets: Record<string, RoutinePreset>;
   invalidPresets: RoutinePresetState["invalidPresets"];
+  presetNotices?: Record<string, string>;
 };
 export type RoutineBatchRequest = {
   routineId: string;

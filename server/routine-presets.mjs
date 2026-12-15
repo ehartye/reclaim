@@ -9,6 +9,8 @@ const keys = new Set([
   "minimumAgeDays",
   "roots",
 ]);
+export const AGE_HINT_ADAPTATION_NOTICE =
+  "Age hints no longer filter folders or block eligible cleanup; saved settings were adapted in memory until you save this preset.";
 const object = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 export function defaultRoutinePreset(routineId, roots = []) {
@@ -20,14 +22,12 @@ export function defaultRoutinePreset(routineId, roots = []) {
     roots: definition.scope === "project" ? normalizeRoots(roots) : [],
   };
 }
-export function validateRoutinePreset(input, { roots = [] } = {}) {
-  if (!object(input) || Object.keys(input).some((key) => !keys.has(key)))
-    throw new Error(
-      "Use only routine parameters; paths, commands and executable arguments are not accepted.",
-    );
-  const definition = getRoutineDefinition(input.routineId);
-  const preset = { ...defaultRoutinePreset(definition.id, roots), ...input };
-  if (preset.policyVersion !== definition.policyVersion)
+function validateRoutinePresetFields(
+  preset,
+  definition,
+  expectedPolicyVersion = definition.policyVersion,
+) {
+  if (preset.policyVersion !== expectedPolicyVersion)
     throw new Error(
       "Routine policy changed. Review and save the preset again.",
     );
@@ -57,17 +57,44 @@ export function validateRoutinePreset(input, { roots = [] } = {}) {
     );
   return {
     routineId: definition.id,
-    policyVersion: definition.policyVersion,
+    policyVersion: expectedPolicyVersion,
     minimumBytes: preset.minimumBytes,
     minimumAgeDays: preset.minimumAgeDays,
     roots: normalizeRoots(preset.roots),
   };
 }
+export function validateRoutinePreset(input, { roots = [] } = {}) {
+  if (!object(input) || Object.keys(input).some((key) => !keys.has(key)))
+    throw new Error(
+      "Use only routine parameters; paths, commands and executable arguments are not accepted.",
+    );
+  const definition = getRoutineDefinition(input.routineId);
+  const preset = { ...defaultRoutinePreset(definition.id, roots), ...input };
+  return validateRoutinePresetFields(preset, definition, definition.policyVersion);
+}
+function validateLegacyV1Preset(input, definition) {
+  if (!object(input) || Object.keys(input).some((key) => !keys.has(key)))
+    throw new Error(
+      "Use only routine parameters; paths, commands and executable arguments are not accepted.",
+    );
+  const preset = {
+    ...defaultRoutinePreset(definition.id),
+    policyVersion: 1,
+    ...input,
+  };
+  return validateRoutinePresetFields(preset, definition, 1);
+}
 // Load only the dedicated routine state, never legacy planner age/MiB settings.
 // Rejected known parameters survive for display/correction, but cannot run.
 export function loadRoutinePresets(stored) {
   if (stored === undefined || stored === null)
-    return { schemaVersion: 1, presets: {}, invalidPresets: {} };
+    return {
+      schemaVersion: 1,
+      presets: {},
+      invalidPresets: {},
+      presetNotices: {},
+      rawPresets: {},
+    };
   if (
     !object(stored) ||
     stored.schemaVersion !== 1 ||
@@ -77,7 +104,13 @@ export function loadRoutinePresets(stored) {
     throw new Error(
       "Unsupported routine preset state. Preserve it before migrating.",
     );
-  const state = { schemaVersion: 1, presets: {}, invalidPresets: {} };
+  const state = {
+    schemaVersion: 1,
+    presets: {},
+    invalidPresets: {},
+    presetNotices: {},
+    rawPresets: {},
+  };
   const entries = { ...stored.invalidPresets, ...stored.presets };
   for (const [id, raw] of Object.entries(entries)) {
     const parameters =
@@ -91,7 +124,47 @@ export function loadRoutinePresets(stored) {
         );
       if (!object(parameters) || parameters.routineId !== id)
         throw new Error("Stored routine identity does not match its key.");
-      state.presets[id] = validateRoutinePreset(parameters);
+      const definition = getRoutineDefinition(id);
+      if (
+        definition.supportsAgeHint &&
+        definition.policyVersion === 2 &&
+        parameters.policyVersion === 1
+      ) {
+        const v1 = validateLegacyV1Preset(parameters, definition);
+        state.presets[id] = validateRoutinePreset({
+          ...v1,
+          policyVersion: 2,
+        });
+        state.rawPresets[id] = structuredClone(raw);
+        state.presetNotices[id] = AGE_HINT_ADAPTATION_NOTICE;
+      } else {
+        state.presets[id] = validateRoutinePreset(parameters);
+        const rawCandidate =
+          object(stored.rawPresets) && Object.hasOwn(stored.rawPresets, id)
+            ? stored.rawPresets[id]
+            : raw;
+        const rawParams =
+          object(rawCandidate) && object(rawCandidate.parameters)
+            ? rawCandidate.parameters
+            : rawCandidate;
+        if (
+          definition.supportsAgeHint &&
+          definition.policyVersion === 2 &&
+          object(rawParams) &&
+          rawParams.routineId === id &&
+          rawParams.policyVersion === 1
+        ) {
+          try {
+            validateLegacyV1Preset(rawParams, definition);
+            state.rawPresets[id] = structuredClone(rawCandidate);
+            state.presetNotices[id] = AGE_HINT_ADAPTATION_NOTICE;
+          } catch {
+            state.rawPresets[id] = structuredClone(raw);
+          }
+        } else {
+          state.rawPresets[id] = structuredClone(raw);
+        }
+      }
     } catch (error) {
       const retained = {};
       if (object(parameters))
@@ -111,8 +184,17 @@ export function saveRoutinePreset(state, input, defaults) {
   const loaded = loadRoutinePresets(state);
   const preset = validateRoutinePreset(input, defaults);
   return {
-    ...loaded,
+    schemaVersion: loaded.schemaVersion,
     presets: { ...loaded.presets, [preset.routineId]: preset },
+    rawPresets: {
+      ...loaded.rawPresets,
+      [preset.routineId]: structuredClone(preset),
+    },
+    presetNotices: Object.fromEntries(
+      Object.entries(loaded.presetNotices).filter(
+        ([id]) => id !== preset.routineId,
+      ),
+    ),
     invalidPresets: Object.fromEntries(
       Object.entries(loaded.invalidPresets).filter(
         ([id]) => id !== preset.routineId,

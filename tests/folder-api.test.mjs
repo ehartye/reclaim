@@ -14,15 +14,18 @@ async function settled(base, count) {
 }
 test("folder-only scans persist aggregate reports and validate operation and strict threshold", async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), "reclaim-folder-api-"));
-  t.after(() => rm(temp, { recursive: true, force: true }));
+  let app;
+  t.after(async () => {
+    await app?.close();
+    await rm(temp, { recursive: true, force: true });
+  });
   const root = path.join(temp, "root"),
     dataDir = path.join(temp, "state");
   await mkdir(path.join(root, "nested"), { recursive: true });
   await writeFile(path.join(root, "nested", "file"), "1234567890");
   await mkdir(path.join(root, "small"));
   await writeFile(path.join(root, "small", "tiny"), "x");
-  let app = await createApp({ dataDir });
-  t.after(() => app.close());
+  app = await createApp({ dataDir });
   await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
   let base = `http://127.0.0.1:${app.server.address().port}`;
   const initial = await fetch(base + "/api/state").then((r) => r.json());
@@ -135,7 +138,12 @@ test("folder-only scans persist aggregate reports and validate operation and str
     await readFile(path.join(root, "nested", "file"), "utf8"),
     "1234567890",
   );
-  await send({ root, operation: "folder-sizes", folderMinBytes: 9 });
+  await send({
+    root,
+    operation: "folder-sizes",
+    folderMinBytes: 9,
+    folderScanMode: "quick",
+  });
   await settled(base, 2);
   const quick = await fetch(base + "/api/scans/" + app.state.scans[0].id).then(
     (r) => r.json(),
@@ -151,12 +159,12 @@ test("folder-only scans persist aggregate reports and validate operation and str
     root,
     operation: "folder-sizes",
     folderMinBytes: 9,
-    folderScanMode: "fresh",
   });
   await settled(base, 3);
   const fresh = await fetch(base + "/api/scans/" + app.state.scans[0].id).then(
     (r) => r.json(),
   );
+  assert.equal(fresh.options.folderScanMode, "fresh");
   assert.equal(fresh.folderSizing.estimated, false);
   assert.equal(fresh.folderSizing.cachedBranchCount, 0);
   assert.equal(fresh.folderSizing.freshFileCount, 2);
@@ -169,7 +177,11 @@ test("quick rescans invalidate ancestor cache after an actual confirmed cleanup"
   const temp = await mkdtemp(
     path.join(tmpdir(), "reclaim-tree-cache-cleanup-"),
   );
-  t.after(() => rm(temp, { recursive: true, force: true }));
+  let app;
+  t.after(async () => {
+    await app?.close();
+    await rm(temp, { recursive: true, force: true });
+  });
   const root = path.join(temp, "search"),
     project = path.join(root, "project"),
     modules = path.join(project, "node_modules");
@@ -177,8 +189,7 @@ test("quick rescans invalidate ancestor cache after an actual confirmed cleanup"
   await writeFile(path.join(project, "package.json"), "{}");
   await writeFile(path.join(project, "package-lock.json"), "{}");
   await writeFile(path.join(modules, "data"), "generated");
-  const app = await createApp({ dataDir: path.join(temp, "state") });
-  t.after(() => app.close());
+  app = await createApp({ dataDir: path.join(temp, "state") });
   await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${app.server.address().port}`,
     state = await fetch(base + "/api/state").then((r) => r.json());
@@ -195,6 +206,7 @@ test("quick rescans invalidate ancestor cache after an actual confirmed cleanup"
     root,
     operation: "folder-sizes",
     folderMinBytes: 1000,
+    folderScanMode: "quick",
   });
   await settled(base, 1);
   const scanId = app.state.scans[0].id;
@@ -212,6 +224,7 @@ test("quick rescans invalidate ancestor cache after an actual confirmed cleanup"
     root,
     operation: "folder-sizes",
     folderMinBytes: 1000,
+    folderScanMode: "quick",
   });
   await settled(base, 2);
   const after = await fetch(base + "/api/scans/" + app.state.scans[0].id).then(
@@ -223,15 +236,18 @@ test("quick rescans invalidate ancestor cache after an actual confirmed cleanup"
 
 test("tree cleanup previews use existing generated-folder verification and known report scope", async (t) => {
   const temp = await mkdtemp(path.join(tmpdir(), "reclaim-tree-cleanup-"));
-  t.after(() => rm(temp, { recursive: true, force: true }));
+  let app;
+  t.after(async () => {
+    await app?.close();
+    await rm(temp, { recursive: true, force: true });
+  });
   const root = path.join(temp, "project"),
     modules = path.join(root, "node_modules");
   await mkdir(modules, { recursive: true });
   await writeFile(path.join(root, "package.json"), "{}");
   await writeFile(path.join(root, "package-lock.json"), "{}");
   await writeFile(path.join(modules, "data"), "generated");
-  const app = await createApp({ dataDir: path.join(temp, "state") });
-  t.after(() => app.close());
+  app = await createApp({ dataDir: path.join(temp, "state") });
   await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${app.server.address().port}`,
     state = await fetch(base + "/api/state").then((r) => r.json());
@@ -278,4 +294,59 @@ test("tree cleanup previews use existing generated-folder verification and known
     (await send("cleanup/prepare", { scanId, directoryPath: modules })).status,
     409,
   );
+});
+
+test("POST /api/scans accepts cached as a synonym for quick folderScanMode", async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), "reclaim-cached-mode-api-"));
+  let app;
+  t.after(async () => {
+    await app?.close();
+    await rm(temp, { recursive: true, force: true });
+  });
+  const root = path.join(temp, "root"),
+    dataDir = path.join(temp, "state");
+  await mkdir(path.join(root, "nested"), { recursive: true });
+  await writeFile(path.join(root, "nested", "file"), "1234567890");
+  await mkdir(path.join(root, "small"));
+  await writeFile(path.join(root, "small", "tiny"), "x");
+  app = await createApp({ dataDir });
+  await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const initial = await fetch(base + "/api/state").then((r) => r.json());
+  const postScan = (body) =>
+    fetch(base + "/api/scans", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Reclaim-Token": initial.token,
+      },
+      body: JSON.stringify(body),
+    });
+
+  const first = await postScan({
+    root,
+    operation: "folder-sizes",
+    folderMinBytes: 9,
+  });
+  assert.equal(first.status, 202);
+  await settled(base, 1);
+
+  const cachedRes = await postScan({
+    root,
+    operation: "folder-sizes",
+    folderMinBytes: 9,
+    folderScanMode: "cached",
+  });
+  assert.equal(
+    cachedRes.status,
+    202,
+    "POST /api/scans must accept folderScanMode: 'cached'",
+  );
+  await settled(base, 2);
+  const cachedReport = await fetch(
+    base + "/api/scans/" + app.state.scans[0].id,
+  ).then((r) => r.json());
+  assert.equal(cachedReport.options.folderScanMode, "cached");
+  assert.equal(cachedReport.folderSizing.estimated, true);
+  assert.equal(cachedReport.folderSizing.cachedBranchCount, 1);
 });

@@ -394,7 +394,7 @@ async function verifyDecisionWorkspace() {
     "Fixture decision check failed",
   );
   await expect(row("windows-temporary")).toContainText(
-    "No matches under saved filters",
+    "No recorded matches",
   );
   const browseStart = requests.length;
   await choice("generated-output").focus();
@@ -804,7 +804,7 @@ async function verifyBatchWorkspace() {
     expect(request.body.parameters).toEqual(parameters);
   }
   await expect(row("npm-cache")).toContainText(
-    "No matches under saved filters",
+    "No recorded matches",
   );
   const auditComparison = async () => {
     const { violations } = await new AxeBuilder({ page }).analyze();
@@ -930,6 +930,17 @@ async function verifyBatchWorkspace() {
   await expect(row("unreal-ddc")).toContainText("Not run");
   expect(ids).toEqual(["unreal-ddc"]);
   await expect(page.getByText(/No real report selected/)).toBeVisible();
+  const noReportRefreshStart = requests.length;
+  await page
+    .locator(".routine-batch-bar")
+    .getByRole("button", { name: "Refresh inventory", exact: true })
+    .click();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
+  await expect(page.getByLabel("Folder path", { exact: true })).toHaveValue("");
+  expect(requests.length).toBe(noReportRefreshStart);
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
   ids = [];
   heldId = "";
   const emptyStart = requests.length;
@@ -1056,8 +1067,8 @@ try {
     .click();
   await expect(page.locator(".routine-candidate")).toHaveCount(2);
   await expect(page.locator(".routine-candidate .routine-mode")).toHaveText([
-    "Review only",
-    "Review only",
+    "Threshold unverified · Review only",
+    "Threshold unverified · Review only",
   ]);
   const estimatedCandidate = page
     .locator(".routine-candidate")
@@ -1121,6 +1132,112 @@ try {
   await page.route("**/api/routines/summaries", (route) =>
     route.fulfill({ json: { summaries: {} } }),
   );
+  await expect(page.locator(".routine-batch-bar")).toContainText(
+    "Source inventory:",
+  );
+  const refreshOpenStart = requests.length;
+  await page
+    .locator(".routine-batch-bar")
+    .getByRole("button", { name: "Refresh inventory", exact: true })
+    .click();
+  await expect(
+    page.getByRole("dialog", { name: "Scan a folder" }),
+  ).toBeVisible();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
+  await expect(page.getByLabel("Folder path", { exact: true })).toHaveValue(
+    root,
+  );
+  expect(requests.length).toBe(refreshOpenStart);
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  // v1 preset adaptation notice + annotation-only age hint never blocks eligible cleanup.
+  const ageCatalog = await (
+    await page.request.get(
+      `http://127.0.0.1:${app.server.address().port}/api/routines`,
+    )
+  ).json();
+  fixtureCatalog = structuredClone(ageCatalog);
+  fixtureCatalog.presets["generated-output"] = {
+    routineId: "generated-output",
+    policyVersion: 2,
+    minimumBytes: 500_000_000,
+    minimumAgeDays: 30,
+    roots: [root],
+  };
+  fixtureCatalog.presetNotices = {
+    "generated-output":
+      "Age hints no longer filter folders or block eligible cleanup; saved settings were adapted in memory until you save this preset.",
+  };
+  fixtureRun = async (route, body) => {
+    if (body.routineId !== "generated-output") {
+      return route.fulfill({ status: 404, json: { error: "Unused" } });
+    }
+    return route.fulfill({
+      json: {
+        id: "age-annotation-run",
+        routineId: "generated-output",
+        policyVersion: 2,
+        parameters: { routineId: "generated-output", ...body.parameters },
+        scanId,
+        sourceInventoryAt: completedAt,
+        checkedAt: await page.evaluate(() => new Date().toISOString()),
+        candidates: [
+          {
+            id: "recent-eligible",
+            path: dist,
+            label: "JavaScript build output",
+            mode: "in-app",
+            kind: "generated",
+            cleanupSupported: true,
+            reason: "Generated output can be rebuilt.",
+            restore: "npm run build",
+            logicalBytes: 600_000_001,
+            estimated: false,
+            complete: true,
+            recordedAt: completedAt,
+            ageState: "recent",
+            newestActivityAt: Date.now(),
+            classification: "qualified-match",
+            sizeEvidence: {
+              kind: "measured",
+              logicalBytes: 600_000_001,
+              measuredAt: completedAt,
+            },
+          },
+        ],
+        coverage: {
+          complete: true,
+          candidateCount: 1,
+          checkedDirectories: 1,
+          errors: [],
+        },
+        notices: [
+          "Folder-own creation/write metadata is an age hint only; it is not last use, complete descendant activity, or disposability.",
+        ],
+      },
+    });
+  };
+  await page.getByRole("button", { name: "Folders", exact: true }).click();
+  await page.getByRole("button", { name: "Routines", exact: true }).click();
+  await openRoutine("generated-output");
+  await expect(page.locator("#routine-detail")).toContainText(
+    "Age hints no longer filter folders or block eligible cleanup",
+  );
+  await row("generated-output")
+    .getByRole("button", { name: "Check routine", exact: true })
+    .click();
+  await expect(page.locator(".routine-candidate")).toContainText(
+    "Age annotation: recent",
+  );
+  await expect(
+    page.getByRole("button", { name: "Review cleanup", exact: true }),
+  ).toBeEnabled();
+  fixtureRun = null;
+  fixtureCatalog = null;
+  await page.getByRole("button", { name: "Folders", exact: true }).click();
+  await page.getByRole("button", { name: "Routines", exact: true }).click();
   await verifyDecisionWorkspace();
   await verifyBatchWorkspace();
   await page.unroute("**/api/routines/summaries");

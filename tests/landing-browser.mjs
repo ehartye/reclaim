@@ -177,13 +177,13 @@ await writeFile(path.join(dataDir, `${olderScanId}.breakdown.json`), "{not-json"
 const persistedGeneratedSummary = {
   schemaVersion: 1,
   routineId: "generated-output",
-  policyVersion: 1,
+  policyVersion: 2,
   scanId: newestScanId,
   checkedAt: tNew,
   status: "successful",
   parameters: {
     routineId: "generated-output",
-    policyVersion: 1,
+    policyVersion: 2,
     minimumBytes: 500_000_000,
     minimumAgeDays: null,
     roots: [root],
@@ -230,13 +230,13 @@ const persistedGeneratedSummary = {
 const persistedEngineSummary = {
   schemaVersion: 1,
   routineId: "engine-imports",
-  policyVersion: 1,
+  policyVersion: 2,
   scanId: newestScanId,
   checkedAt: tOld,
   status: "successful",
   parameters: {
     routineId: "engine-imports",
-    policyVersion: 1,
+    policyVersion: 2,
     minimumBytes: 500_000_000,
     minimumAgeDays: null,
     roots: [root],
@@ -280,14 +280,14 @@ await writeFile(
       presets: {
         "generated-output": {
           routineId: "generated-output",
-          policyVersion: 1,
+          policyVersion: 2,
           minimumBytes: 500_000_000,
           minimumAgeDays: null,
           roots: [root],
         },
         "engine-imports": {
           routineId: "engine-imports",
-          policyVersion: 1,
+          policyVersion: 2,
           minimumBytes: -5,
           minimumAgeDays: null,
           roots: [root],
@@ -549,6 +549,81 @@ try {
   await page
     .getByLabel("Folder scan", { exact: true })
     .selectOption(newestScanId);
+
+  // 7c. Unverified threshold leads (cached / lower-bound) must show "Threshold unverified · Review only" and never render "Review cleanup".
+  await page.route("**/api/routines/run", async (route) => {
+    const body = route.request().postDataJSON();
+    await route.fulfill({
+      json: {
+        id: "unverified-recheck-run",
+        routineId: body.routineId,
+        policyVersion: 2,
+        parameters: {
+          routineId: body.routineId,
+          policyVersion: 2,
+          minimumBytes: 500_000_000,
+          minimumAgeDays: null,
+          roots: [root],
+        },
+        scanId: newestScanId,
+        checkedAt: await page.evaluate(() => new Date().toISOString()),
+        candidates: [
+          {
+            id: "cached-unverified",
+            path: distDir,
+            mode: "in-app",
+            kind: "generated",
+            cleanupSupported: true,
+            label: "JavaScript build output",
+            reason: "Generated output can be rebuilt.",
+            logicalBytes: 600_000_000,
+            estimated: true,
+            complete: true,
+            recordedAt: tNew,
+            classification: "unverified-lead",
+            sizeEvidence: {
+              kind: "cached",
+              logicalBytes: 600_000_000,
+              measuredAt: tNew,
+            },
+          },
+          {
+            id: "lower-bound-unverified",
+            path: path.join(root, "partial-build"),
+            mode: "in-app",
+            kind: "generated",
+            cleanupSupported: true,
+            label: "Partial build output",
+            reason: "Generated output can be rebuilt.",
+            logicalBytes: 600_000_000,
+            estimated: false,
+            complete: false,
+            recordedAt: tNew,
+            sizeEvidence: {
+              kind: "lower-bound",
+              logicalBytes: 600_000_000,
+              measuredAt: tNew,
+            },
+          },
+        ],
+        coverage: {
+          complete: false,
+          candidateCount: 2,
+          checkedDirectories: 2,
+          errors: [],
+        },
+        notices: [],
+      },
+    });
+  });
+  await genCard
+    .getByRole("button", { name: "Re-check", exact: true })
+    .click();
+  await expect(genCard).toContainText("Threshold unverified · Review only");
+  await expect(
+    genCard.getByRole("button", { name: "Review cleanup", exact: true }),
+  ).toHaveCount(0);
+  await page.unroute("**/api/routines/run");
 
   // Re-check again, verify scan switch clears liveRuns, then re-check and delete via CleanupDialog.
   await genCard

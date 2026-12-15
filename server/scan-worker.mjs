@@ -1,6 +1,6 @@
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
-import { writeFile, statfs } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { open, rename, rm, statfs } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { scan } from "./scanner.mjs";
 import { loadFolderCache, saveFolderCache } from "./folder-cache.mjs";
@@ -8,6 +8,56 @@ import {
   buildSpaceBreakdown,
   writeSpaceBreakdown,
 } from "./space-breakdown.mjs";
+import { writeInventoryIndexFromScan } from "./inventory-index.mjs";
+
+export async function writeScanReportAtomically(filePath, result) {
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  const handle = await open(tempPath, "wx", 0o600);
+  let written = false;
+  let renamed = false;
+  try {
+    const entries = Object.entries(result).filter(
+      ([, value]) => value !== undefined,
+    );
+    await handle.write("{");
+    let firstKey = true;
+    for (const [key, value] of entries) {
+      const prefix = (firstKey ? "" : ",") + JSON.stringify(key) + ":";
+      firstKey = false;
+      if (key === "directories" && Array.isArray(value)) {
+        await handle.write(prefix + "[");
+        let chunk = "";
+        for (let i = 0; i < value.length; i++) {
+          chunk += (i > 0 ? "," : "") + JSON.stringify(value[i]);
+          if (chunk.length >= 65536) {
+            await handle.write(chunk);
+            chunk = "";
+          }
+        }
+        if (chunk) await handle.write(chunk);
+        await handle.write("]");
+      } else {
+        await handle.write(prefix + JSON.stringify(value));
+      }
+    }
+    await handle.write("}");
+    await handle.sync();
+    written = true;
+  } finally {
+    await handle.close();
+    if (!written) {
+      await rm(tempPath, { force: true }).catch(() => {});
+    }
+  }
+  try {
+    await rename(tempPath, filePath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      await rm(tempPath, { force: true }).catch(() => {});
+    }
+  }
+}
 
 export async function writeScanBreakdown(
   result,
@@ -49,6 +99,9 @@ if (!isMainThread && parentPort && workerData) {
     const folderCache = await loadFolderCache(
       workerData.dataDir,
       workerData.options,
+      workerData.cleanupChanges !== undefined
+        ? { cleanupChanges: workerData.cleanupChanges }
+        : undefined,
     );
     const result = await scan(workerData.options, {
       signal,
@@ -75,10 +128,11 @@ if (!isMainThread && parentPort && workerData) {
       };
     } catch {}
     await writeScanBreakdown(result, workerData.dataDir);
-    await writeFile(
+    await writeScanReportAtomically(
       path.join(workerData.dataDir, result.id + ".json"),
-      JSON.stringify(result),
+      result,
     );
+    await writeInventoryIndexFromScan(workerData.dataDir, result);
     const summary = {
       id: result.id,
       operation: "folder-sizes",

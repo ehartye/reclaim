@@ -13,7 +13,6 @@ import path from "node:path";
 import { createApp } from "../server/app.mjs";
 test("configured development roots, saved folder targets and confirmed deletion persist through HTTP and restart", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "reclaim-cleanup-api-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const root = path.join(dir, "projects"),
     project = path.join(root, "app"),
     target = path.join(project, "dist"),
@@ -25,7 +24,10 @@ test("configured development roots, saved folder targets and confirmed deletion 
   );
   await writeFile(path.join(target, "bundle.js"), "built");
   let app = await createApp({ dataDir });
-  t.after(() => app.close());
+  t.after(async () => {
+    await app?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${app.server.address().port}`,
     state = await fetch(base + "/api/state").then((r) => r.json());
@@ -108,7 +110,6 @@ test(
   { skip: process.platform !== "win32" },
   async (t) => {
     const dir = await mkdtemp(path.join(tmpdir(), "reclaim-cleanup-close-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
     const project = path.join(dir, "project"),
       target = path.join(project, "dist");
     await mkdir(target, { recursive: true });
@@ -118,7 +119,10 @@ test(
     );
     await writeFile(path.join(target, "bundle.js"), "data");
     const app = await createApp({ dataDir: path.join(dir, "data") });
-    t.after(() => app.close());
+    t.after(async () => {
+      await app.close();
+      await rm(dir, { recursive: true, force: true });
+    });
     await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${app.server.address().port}`,
       state = await fetch(base + "/api/state").then((r) => r.json());
@@ -169,7 +173,6 @@ test(
 );
 test("cleanup from a saved folder records its completed audit without a review disposition", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "reclaim-finding-cleanup-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const root = path.join(dir, "project");
   await mkdir(path.join(root, "dist"), { recursive: true });
   await writeFile(
@@ -178,7 +181,10 @@ test("cleanup from a saved folder records its completed audit without a review d
   );
   await writeFile(path.join(root, "dist", "bundle.js"), "generated");
   const app = await createApp({ dataDir: path.join(dir, "data") });
-  t.after(() => app.close());
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${app.server.address().port}`,
     state = await fetch(base + "/api/state").then((r) => r.json());

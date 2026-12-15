@@ -140,9 +140,95 @@ try {
     path: "review/ignored-folders-mobile.png",
     fullPage: true,
   });
+  await page.setViewportSize({ width: 1440, height: 1050 });
+  // Exercise below-threshold unverified leads (lower-bound, cached, unknown) separated from recorded matches.
+  const scanId = app.state.scans[0].id;
+  await page.route("**/api/folders/ignored", (route) =>
+    route.fulfill({
+      json: {
+        scanId,
+        recordedAt: "2026-12-01T10:01:00.000Z",
+        checkedAt: "2026-12-02T10:00:00.000Z",
+        sourceInventoryAt: "2026-12-01T10:01:00.000Z",
+        minimumBytes: 500_000_000,
+        targets: [
+          {
+            path: path.join(root, "Intermediate"),
+            bytes: 600_000_000,
+            fileCount: 1,
+            complete: true,
+            estimated: false,
+            repository: root,
+            ignore: { source: ".gitignore", line: 1, pattern: "Intermediate/" },
+            cleanupSupported: true,
+            reason: "Unreal Engine",
+            classification: "qualified-match",
+            sizeEvidence: {
+              kind: "measured",
+              logicalBytes: 600_000_000,
+              measuredAt: "2026-12-01T10:01:00.000Z",
+            },
+          },
+          {
+            path: path.join(root, "partial-small"),
+            bytes: 10,
+            fileCount: 1,
+            complete: false,
+            estimated: false,
+            repository: root,
+            ignore: { source: ".gitignore", line: 4, pattern: "partial-small/" },
+            cleanupSupported: false,
+            reason:
+              "Threshold unverified · Review only: recorded size is cached, partial, or unknown; run a fresh folder totals scan before cleanup.",
+            classification: "unverified-lead",
+            sizeEvidence: {
+              kind: "lower-bound",
+              logicalBytes: 10,
+              measuredAt: "2026-12-01T10:01:00.000Z",
+            },
+          },
+        ],
+        coverage: {
+          complete: true,
+          candidateCount: 2,
+          checkedDirectories: 2,
+          repositories: 1,
+          directoryLimit: 10000,
+          matchedCount: 1,
+          unverifiedLeadCount: 1,
+        },
+        errors: [],
+        skipped: [],
+        notices: [],
+      },
+    }),
+  );
+  await page
+    .getByRole("button", { name: "Run ignored-folder check", exact: true })
+    .click();
+  await expect(page.locator(".folder-total-summary")).toContainText(
+    "1 recorded matches",
+  );
+  await expect(page.locator(".folder-total-summary")).toContainText(
+    "1 unverified leads",
+  );
+  const leadRow = page
+    .locator(".ignored-folder-row")
+    .filter({ hasText: "partial-small" });
+  await expect(leadRow).toContainText("Threshold unverified · Review only");
+  await expect(
+    leadRow.getByRole("button", { name: /Review cleanup/ }),
+  ).toHaveCount(0);
+  await leadRow
+    .getByRole("button", { name: "Refresh inventory", exact: true })
+    .click();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(errors).toEqual([]);
   console.log(
-    "Git-ignored operation: rules, review-only data, Unreal confirmation, thresholds, saved preference, desktop/mobile and accessibility passed.",
+    "Git-ignored operation: rules, review-only data, unverified leads, Unreal confirmation, thresholds, saved preference, desktop/mobile and accessibility passed.",
   );
 } finally {
   await browser.close();

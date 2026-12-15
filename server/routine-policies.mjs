@@ -150,7 +150,7 @@ export const routineDefinitions = Object.freeze(
     ([id, label, mode, scope, recoveryCost, description, boundary, url]) =>
       Object.freeze({
         id,
-        policyVersion: 1,
+        policyVersion: scope === "project" ? 2 : 1,
         label,
         mode,
         scope,

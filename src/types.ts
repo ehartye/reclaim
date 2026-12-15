@@ -16,6 +16,8 @@ export type Directory = {
   estimated?: boolean;
   measuredAt?: string;
   hasGitFile?: boolean;
+  sizeEvidence?: import("../shared/inventory-evidence.ts").SizeEvidence;
+  freshness?: import("../shared/inventory-evidence.ts").FreshnessEvidence;
 };
 export type FolderInspection = {
   path: string;
@@ -27,12 +29,16 @@ export type IgnoredFolderResult = {
   scanId: string;
   recordedAt: string;
   checkedAt: string;
+  sourceInventoryAt?: string | null;
+  freshness?: import("../shared/inventory-evidence.ts").FreshnessEvidence;
   minimumBytes: number;
   targets: (Directory & {
     repository: string;
     ignore: { source: string; line: number; pattern: string };
     cleanupSupported: boolean;
     reason: string;
+    classification?: import("../shared/inventory-evidence.ts").ThresholdClassification;
+    sourceInventoryAt?: string | null;
   })[];
   coverage: {
     complete: boolean;
@@ -40,6 +46,8 @@ export type IgnoredFolderResult = {
     checkedDirectories: number;
     repositories: number;
     directoryLimit: number;
+    matchedCount?: number;
+    unverifiedLeadCount?: number;
   };
   errors: { path: string; reason: string }[];
   skipped: { path: string; reason: string }[];
@@ -73,11 +81,15 @@ export type Scan = {
   skipped: { path: string; reason: string }[];
   errors: { path: string; reason: string }[];
   notices: string[];
+  lifecycle?: import("../shared/inventory-evidence.ts").EvidenceLifecycle;
+  coverage?: import("../shared/inventory-evidence.ts").CoverageEvidence;
+  freshness?: import("../shared/inventory-evidence.ts").FreshnessEvidence;
+  sizeEvidence?: import("../shared/inventory-evidence.ts").SizeEvidence;
   disk?: { total: number; free: number };
   options: Settings & {
     operation?: string;
     folderMinBytes?: number;
-    folderScanMode?: "quick" | "fresh";
+    folderScanMode?: "quick" | "cached" | "fresh";
   };
 };
 export type ScanSummary = Pick<
@@ -98,6 +110,21 @@ export type Settings = {
   skipCloud: boolean;
   folderMinBytes?: number;
 };
+export type {
+  EvidenceLifecycle,
+  CoverageStatus,
+  OmissionCounters,
+  OmissionDetail,
+  CoverageEvidence,
+  FreshnessKind,
+  FreshnessEvidence,
+  SizeEvidenceKind,
+  SizeEvidence,
+  ThresholdClassification,
+  ThresholdClassificationResult,
+  LegacyReportEvidence,
+  LegacyDirectoryEvidence,
+} from "../shared/inventory-evidence.ts";
 export type {
   RoutineDefinition,
   RoutinePreset,
@@ -143,6 +170,21 @@ export type RoutineCatalog = {
   definitions: import("../shared/routines.ts").RoutineDefinition[];
   presets: Record<string, import("../shared/routines.ts").RoutinePreset>;
   invalidPresets: import("../shared/routines.ts").RoutinePresetState["invalidPresets"];
+  presetNotices?: Record<string, string>;
+};
+export type RecoveryNotice = {
+  required: boolean;
+  reason: string;
+  uncleanExit: boolean;
+  unfinishedCleanups: {
+    id: string;
+    path: string;
+    kind?: string;
+    status: string;
+    startedAt?: string;
+    completedAt?: string;
+    error?: string;
+  }[];
 };
 export type State = {
   routines?: import("../shared/routines.ts").RoutinePresetState;
@@ -150,6 +192,7 @@ export type State = {
     string,
     import("../shared/routine-summaries.ts").RoutineSummaryEntry
   >;
+  recoveryNotice?: RecoveryNotice | null;
   cleanupBusy: boolean;
   cleanups: CleanupRecord[];
   token: string;

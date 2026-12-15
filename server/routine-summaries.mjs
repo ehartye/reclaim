@@ -196,7 +196,7 @@ export function buildPersistedRoutineSummary(run, definition) {
 function validateParameters(parameters, routineId) {
   if (!isPlainObject(parameters)) return null;
   if (parameters.routineId !== routineId) return null;
-  if (!Number.isSafeInteger(parameters.policyVersion)) return null;
+  if (!Number.isSafeInteger(parameters.policyVersion) || parameters.policyVersion < 1) return null;
   if (
     !Number.isSafeInteger(parameters.minimumBytes) ||
     parameters.minimumBytes < 0 ||
@@ -315,7 +315,7 @@ function validateSummaryEntry(routineId, raw) {
   } catch {
     return null;
   }
-  if (!Number.isSafeInteger(raw.policyVersion)) return null;
+  if (!Number.isSafeInteger(raw.policyVersion) || raw.policyVersion < 1) return null;
   if (
     typeof raw.checkedAt !== "string" ||
     !Number.isFinite(Date.parse(raw.checkedAt))

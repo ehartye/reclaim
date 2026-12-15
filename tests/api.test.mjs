@@ -1,13 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, mkdir, rm, rmdir } from "node:fs/promises";
+import { mkdtemp, writeFile, mkdir, rm, rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createApp } from "../server/app.mjs";
 
 test("HTTP lifecycle persists real scans, folder reports; rejects foreign writes", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "reclaim-api-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const root = path.join(dir, "workspace");
   await mkdir(path.join(root, "node_modules"), { recursive: true });
   await writeFile(
@@ -16,15 +15,29 @@ test("HTTP lifecycle persists real scans, folder reports; rejects foreign writes
   );
   const revealed = [];
   let revealError = null;
+  let failStateWrite = false;
   const app = await createApp({
     dataDir: path.join(dir, "data"),
     revealFolder: async (folder) => {
       if (revealError) throw revealError;
       revealed.push(folder);
     },
+    stateFileOps: {
+      rename: async (from, to) => {
+        if (failStateWrite && path.basename(to) === "state.json") {
+          throw new Error("Injected rename failure");
+        }
+        return rename(from, to);
+      },
+    },
+  });
+  let reopened;
+  t.after(async () => {
+    await reopened?.close();
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
   });
   await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
-  t.after(() => app.close());
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const state = await fetch(base + "/api/state").then((r) => r.json());
   assert(state.token);
@@ -114,18 +127,16 @@ test("HTTP lifecycle persists real scans, folder reports; rejects foreign writes
       .status,
     200,
   );
-  const blockedTemp = path.join(dir, "data", "state.tmp");
-  await mkdir(blockedTemp);
+  failStateWrite = true;
   assert.equal((await send("/api/settings", { skipCloud: true })).status, 500);
-  await rmdir(blockedTemp);
+  failStateWrite = false;
   assert.equal(
     (await send("/api/settings", { skipCloud: false })).status,
     200,
     "Persistence recovers after a temporary write failure",
   );
   await app.close();
-  const reopened = await createApp({ dataDir: path.join(dir, "data") });
-  t.after(() => reopened.close());
+  reopened = await createApp({ dataDir: path.join(dir, "data") });
   assert.equal(reopened.state.settings.skipCloud, false);
   assert.equal(reopened.state.scans.length, 1);
 });

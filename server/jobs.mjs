@@ -5,11 +5,17 @@ export function runScanJob({
   dataDir,
   signal,
   onProgress = () => {},
+  cleanupChanges,
 }) {
   const cancellation = new SharedArrayBuffer(4),
     flag = new Int32Array(cancellation);
   const worker = new Worker(new URL("./scan-worker.mjs", import.meta.url), {
-    workerData: { options, dataDir, cancellation },
+    workerData: {
+      options,
+      dataDir,
+      cancellation,
+      ...(cleanupChanges !== undefined ? { cleanupChanges } : {}),
+    },
     execArgv: [],
   });
   const abort = () => {

@@ -88,3 +88,82 @@ test("healthy completed results preserve their outcome and cache notices remain 
     true,
   );
 });
+test("additive WP1 evidence distinguishes healthy cached/policy-excluded, cancelled and failed runs", () => {
+  const cachedHealthy = presentScanCoverage(
+    scan({
+      status: "partial",
+      lifecycle: "completed",
+      folderSizing: { scopeComplete: false, estimated: true },
+      coverage: {
+        status: "partial",
+        omissions: {
+          policyExcluded: 2,
+          protected: 1,
+          unavailable: 0,
+          changed: 0,
+          limited: 3,
+        },
+        details: [],
+        omittedDetailCount: 0,
+      },
+      freshness: {
+        kind: "mixed",
+        measuredAt: "2026-12-01T00:00:00.000Z",
+        sourceInventoryAt: "2026-12-02T00:00:00.000Z",
+        checkedAt: null,
+      },
+      sizeEvidence: {
+        kind: "cached",
+        logicalBytes: 1234,
+        measuredAt: "2026-12-01T00:00:00.000Z",
+      },
+    }),
+  );
+  assert.equal(cachedHealthy.label, "Results available");
+  assert.equal(cachedHealthy.tone, "info");
+  assert.equal(cachedHealthy.policyOmissionCount, 3);
+  assert.equal(cachedHealthy.partialOmissionCount, 3);
+  assert.match(cachedHealthy.summary, /not a failure/i);
+
+  const cancelled = presentScanCoverage(
+    scan({
+      status: "cancelled",
+      lifecycle: "cancelled",
+      coverage: {
+        status: "partial",
+        omissions: {
+          policyExcluded: 0,
+          protected: 0,
+          unavailable: 0,
+          changed: 0,
+          limited: 1,
+        },
+        details: [],
+        omittedDetailCount: 0,
+      },
+    }),
+  );
+  assert.equal(cancelled.label, "Stopped");
+  assert.equal(cancelled.tone, "warning");
+
+  const failed = presentScanCoverage(
+    scan({
+      status: "failed",
+      lifecycle: "failed",
+      coverage: {
+        status: "unknown",
+        omissions: {
+          policyExcluded: 0,
+          protected: 0,
+          unavailable: 1,
+          changed: 0,
+          limited: 0,
+        },
+        details: [],
+        omittedDetailCount: 0,
+      },
+    }),
+  );
+  assert.equal(failed.label, "Failed");
+  assert.equal(failed.tone, "error");
+});

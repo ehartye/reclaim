@@ -51,7 +51,9 @@ function App() {
   const [scanPreset, setScanPreset] = useState<{
     root?: string;
     folderMinBytes?: number;
+    folderScanMode?: "fresh" | "quick" | "cached";
   }>();
+  const [acknowledgingRecovery, setAcknowledgingRecovery] = useState(false);
   const [cleanupRequest, setCleanupRequest] = useState<object | null>(null),
     [routineCleanupRequest, setRoutineCleanupRequest] = useState<{
       runId: string;
@@ -74,6 +76,8 @@ function App() {
   );
   const folderScans =
     state?.scans.filter((s) => s.operation === "folder-sizes") || [];
+  const selectedScanSummary =
+    folderScans.find((s) => s.id === selectedScanId) || null;
   const changedSinceScan = useMemo(() => {
     if (!scan) return false;
     const norm = (s: string) => {
@@ -259,6 +263,21 @@ function App() {
   }
   const canScan =
     !!state && !state.job && !state.cleanupBusy && workspaceStatus === "ready";
+  async function acknowledgeRecovery() {
+    if (acknowledgingRecovery) return;
+    setAcknowledgingRecovery(true);
+    try {
+      await api("recovery/acknowledge", {});
+      const next: State = await api("state");
+      token.current = next.token;
+      setState(next);
+      notify("Recovery notice acknowledged");
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setAcknowledgingRecovery(false);
+    }
+  }
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -352,9 +371,6 @@ function App() {
             >
               <Settings2 size={17} />
             </button>
-            <span className="read-only">
-              <ShieldCheck size={14} /> Read-only analysis
-            </span>
             <button
               className="primary small"
               disabled={!canScan}
@@ -394,6 +410,41 @@ function App() {
                 Stop scan
               </button>
             </div>
+          )}
+          {state?.recoveryNotice?.required && (
+            <section
+              className="alert recovery-banner"
+              role="region"
+              aria-label="Recovery notice"
+            >
+              <TriangleAlert size={18} />
+              <div className="recovery-banner-body">
+                <strong>Recovery review required</strong>
+                <p>{state.recoveryNotice.reason}</p>
+                {state.recoveryNotice.unfinishedCleanups.length > 0 && (
+                  <ul className="recovery-banner-list">
+                    {state.recoveryNotice.unfinishedCleanups.map((item) => (
+                      <li key={item.id}>
+                        <code>{item.path}</code> ({item.status}
+                        {item.startedAt ? `, ${date(item.startedAt)}` : ""})
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p>
+                  Destructive cleanup preparation stays blocked until you review
+                  and acknowledge this state.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="secondary small"
+                disabled={acknowledgingRecovery}
+                onClick={() => void acknowledgeRecovery()}
+              >
+                {acknowledgingRecovery ? "Acknowledging…" : "Review & acknowledge"}
+              </button>
+            </section>
           )}
           {state?.lastError && (
             <div className="alert error" role="alert">
@@ -526,9 +577,21 @@ function App() {
               {scan && (
                 <>
                   {scanCoverage?.showBanner && (
-                    <div className="alert">
+                    <div
+                      className={`alert ${
+                        scanCoverage.tone === "error"
+                          ? "error"
+                          : scanCoverage.tone === "info"
+                            ? "info"
+                            : ""
+                      }`}
+                      role={scanCoverage.tone === "error" ? "alert" : "status"}
+                    >
                       <TriangleAlert size={18} />
-                      {scanCoverage.summary}
+                      <span>
+                        <strong>{scanCoverage.label}.</strong>{" "}
+                        {scanCoverage.summary}
+                      </span>
                       <button onClick={() => setCoverage(true)}>
                         View coverage
                       </button>
@@ -537,6 +600,7 @@ function App() {
                   <LargeFolders
                     key={scan.id}
                     scan={scan}
+                    canScan={canScan}
                     onFindIgnored={(minimumBytes) =>
                       api("folders/ignored", { scanId: scan.id, minimumBytes })
                     }
@@ -551,8 +615,12 @@ function App() {
                     onReveal={reveal}
                     onPrepare={setCleanupRequest}
                     changedSinceScan={changedSinceScan}
-                    onScan={(folderMinBytes) => {
-                      setScanPreset({ root: scan.root, folderMinBytes });
+                    onScan={(folderMinBytes, folderScanMode = "fresh") => {
+                      setScanPreset({
+                        root: scan.root,
+                        folderMinBytes,
+                        folderScanMode,
+                      });
                       setScanOpen(true);
                     }}
                   />
@@ -637,6 +705,16 @@ function App() {
               key={selectedScanId || "no-report"}
               api={api}
               scanId={selectedScanId || undefined}
+              scanRoot={selectedScanSummary?.root}
+              sourceInventoryAt={selectedScanSummary?.completedAt ?? null}
+              canScan={canScan}
+              onRefreshInventory={(root) => {
+                setScanPreset({
+                  ...(root ? { root } : {}),
+                  folderScanMode: "fresh",
+                });
+                setScanOpen(true);
+              }}
               onPrepare={setRoutineCleanupRequest}
               initialRoutineId={routineInitial?.routineId}
               initialSection={routineInitial?.section}

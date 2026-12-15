@@ -23,6 +23,7 @@ export function CoverageDialog({
   onClose: () => void;
 }) {
   const coverage = presentScanCoverage(scan);
+  const omissions = coverage.coverageEvidence.omissions;
   return (
     <Dialog label="Scan coverage" onClose={onClose}>
       <div className="modal-heading">
@@ -48,9 +49,24 @@ export function CoverageDialog({
         <span>
           <b>{coverage.label}</b> scan outcome
         </span>
+        <span>
+          <b>{coverage.policyOmissionCount.toLocaleString()}</b> policy /
+          protected
+        </span>
+        <span>
+          <b>{coverage.partialOmissionCount.toLocaleString()}</b> unavailable /
+          limited
+        </span>
       </div>
       <div className="coverage-body coverage-decision">
         <p className="coverage-lead">{coverage.summary}</p>
+        {coverage.sourceInventoryAt && (
+          <p className="fine-print">
+            Saved inventory recorded{" "}
+            {new Date(coverage.sourceInventoryAt).toLocaleString()} · Freshness:{" "}
+            {coverage.freshness.kind} · Size evidence: {coverage.sizeEvidence.kind}
+          </p>
+        )}
         {coverage.issueCount > 0 && (
           <section>
             <h3>Needs attention ({coverage.issueCount} recorded)</h3>
@@ -60,6 +76,16 @@ export function CoverageDialog({
             </p>
             <Paths entries={scan.errors} />
             <Paths entries={coverage.unresolved} />
+          </section>
+        )}
+        {omissions.limited > 0 && (
+          <section>
+            <h3>Cached or limited branches ({omissions.limited.toLocaleString()})</h3>
+            <p>
+              Cached estimate pruning or early stop omitted descendant
+              inspection. Lowering view thresholds cannot recover skipped
+              descendants; run Refresh inventory in Fresh mode for full totals.
+            </p>
           </section>
         )}
         {coverage.cacheNotices.length > 0 && (
@@ -113,7 +139,8 @@ export function CoverageDialog({
         <details className="coverage-group">
           <summary>Scan settings and diagnostics</summary>
           <p>
-            Recorded status: {scan.status}. Recorded at:{" "}
+            Recorded status: {scan.status} (lifecycle: {coverage.lifecycle},
+            coverage: {coverage.coverageEvidence.status}). Recorded at:{" "}
             {scan.completedAt || scan.startedAt}.
           </p>
           <p>

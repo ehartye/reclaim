@@ -27,7 +27,13 @@ import {
 
 async function createFixture(t, { withBreakdown = false, reportOverrides } = {}) {
   const temp = await mkdtemp(path.join(tmpdir(), "reclaim-routine-summaries-"));
-  t.after(() => rm(temp, { recursive: true, force: true }));
+  let app = null;
+  let extraApp = null;
+  t.after(async () => {
+    await extraApp?.close().catch(() => {});
+    await app?.close().catch(() => {});
+    await rm(temp, { recursive: true, force: true });
+  });
 
   const rootA = path.join(temp, "workspace-a");
   const rootB = path.join(temp, "workspace-b");
@@ -153,8 +159,7 @@ async function createFixture(t, { withBreakdown = false, reportOverrides } = {})
     notices: ["Fixture probe notice."],
   });
 
-  const app = await createApp({ dataDir, routineProbe: probe });
-  t.after(() => app.close());
+  app = await createApp({ dataDir, routineProbe: probe });
   await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const statePayload = await fetch(`${base}/api/state`).then((r) => r.json());
@@ -178,6 +183,9 @@ async function createFixture(t, { withBreakdown = false, reportOverrides } = {})
     dataDir,
     scanId,
     app,
+    setExtraApp(next) {
+      extraApp = next;
+    },
     base,
     token: statePayload.token,
     post,
@@ -234,7 +242,7 @@ test("POST /api/routines/run persists compact read-only summary across restart a
     dataDir: f.dataDir,
     routineProbe: f.probe,
   });
-  t.after(() => restarted.close());
+  f.setExtraApp(restarted);
   await new Promise((resolve) =>
     restarted.server.listen(0, "127.0.0.1", resolve),
   );
@@ -287,12 +295,12 @@ test("buildPersistedRoutineSummary strips unbounded errors and compactRoutineSum
   const fakeRun = {
     id: "secret-run-id",
     routineId: "generated-output",
-    policyVersion: 1,
+    policyVersion: 2,
     scanId: "scan-123",
     checkedAt: "2026-12-10T10:00:00.000Z",
     parameters: {
       routineId: "generated-output",
-      policyVersion: 1,
+      policyVersion: 2,
       minimumBytes: 500_000_000,
       minimumAgeDays: null,
       roots: ["C:\\dev"],
@@ -518,11 +526,11 @@ test("loadRoutineSummaries & projectRoutineSummaries validate strictly without d
   const validSummary = buildPersistedRoutineSummary({
     id: "run-1",
     routineId: "generated-output",
-    policyVersion: 1,
+    policyVersion: 2,
     checkedAt: "2026-12-10T10:00:00.000Z",
     parameters: {
       routineId: "generated-output",
-      policyVersion: 1,
+      policyVersion: 2,
       minimumBytes: 500_000_000,
       minimumAgeDays: null,
       roots: ["C:\\nonexistent\\root"],
@@ -599,7 +607,7 @@ test("loadRoutineSummaries & projectRoutineSummaries validate strictly without d
   assert.equal(extractCleanupChanges(cleanups).length, 1);
 
   const projected = projectRoutineSummaries(loaded, cleanups, [
-    { id: "generated-output", policyVersion: 1 },
+    { id: "generated-output", policyVersion: 2 },
     { id: "npm-cache", policyVersion: 2 }, // mismatch -> filtered out
   ]);
   assert.deepEqual(Object.keys(projected), ["generated-output"]);

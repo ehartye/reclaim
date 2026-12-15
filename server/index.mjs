@@ -48,7 +48,7 @@ export async function startService({
       `Reclaim is ready at http://127.0.0.1:${app.server.address().port}`,
     );
     return { app, close };
-  } catch {
+  } catch (cause) {
     if (app) {
       try {
         await close();
@@ -56,7 +56,10 @@ export async function startService({
         logger.error("Reclaim could not finish closing.");
       }
     }
-    throw new Error("Reclaim could not start.");
+    throw Object.assign(new Error("Reclaim could not start."), {
+      code: cause?.code,
+      cause,
+    });
   }
 }
 

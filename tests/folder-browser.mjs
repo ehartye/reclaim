@@ -43,17 +43,22 @@ const browser = await chromium.launch({ headless: true }),
   }),
   page = await context.newPage(),
   errors = [],
-  requests = [];
+  requests = [],
+  mutations = [];
 page.setDefaultTimeout(5000);
 page.on("pageerror", (e) => errors.push(e.message));
 page.on("request", (r) => {
   if (r.url().includes("/api/folders/inspect")) requests.push(r.postDataJSON());
+  if (r.method() === "POST") mutations.push(new URL(r.url()).pathname);
 });
 try {
   await page.goto(`http://127.0.0.1:${app.server.address().port}`);
+  await expect(page.locator(".topbar .read-only")).toHaveCount(0);
   await page.getByRole("button", { name: "New scan", exact: true }).click();
   await expect(page.getByLabel("Operation", { exact: true })).toHaveCount(0);
-  await expect(page.getByLabel("Quick scan", { exact: true })).toBeChecked();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
   await page.getByLabel("Folder path", { exact: true }).fill(root);
   await page.getByRole("button", { name: "Start scan", exact: true }).click();
   await expect(
@@ -166,26 +171,50 @@ try {
     })
     .click();
   await expect(page.locator(".folder-tree-row")).toHaveCount(60);
+  const openRefreshBefore = mutations.length;
   await page
-    .getByRole("button", { name: "Scan folder totals", exact: true })
+    .getByRole("button", { name: "Refresh inventory", exact: true })
     .click();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
+  expect(mutations.length).toBe(openRefreshBefore);
   await page
     .getByLabel("Folder size greater than", { exact: true })
     .fill("500");
-  await page.getByLabel("Quick scan", { exact: true }).uncheck();
   await page.getByRole("button", { name: "Start scan", exact: true }).click();
   await expect.poll(() => app.state.scans.length, { timeout: 15000 }).toBe(2);
   expect(app.state.scans[0].operation).toBe("folder-sizes");
   await expect(page.locator(".folder-tree-row")).toHaveCount(1);
   await page
-    .getByRole("button", { name: "Scan folder totals", exact: true })
+    .getByRole("button", { name: "Refresh inventory", exact: true })
+    .first()
     .click();
-  await expect(page.getByLabel("Quick scan", { exact: true })).toBeChecked();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
+  await page.getByLabel("Cached estimate", { exact: true }).check();
   await page.getByRole("button", { name: "Start scan", exact: true }).click();
   await expect.poll(() => app.state.scans.length, { timeout: 15000 }).toBe(3);
   await expect(
     page.getByText("Estimated from saved branch totals.", { exact: true }),
   ).toBeVisible();
+  await expect(page.locator(".folder-total-summary")).toContainText(
+    "unverified leads",
+  );
+  const unverifiedGroup = page.locator(".unverified-leads-group");
+  await expect(unverifiedGroup).toBeVisible();
+  await expect(unverifiedGroup).not.toHaveAttribute("open", "");
+  const beforeUnverifiedToggle = mutations.length;
+  await unverifiedGroup.locator("> summary").click();
+  await expect(unverifiedGroup).toHaveAttribute("open", "");
+  await expect(
+    unverifiedGroup.locator(".unverified-lead-row").first(),
+  ).toContainText("Threshold unverified · Review only");
+  await expect(
+    unverifiedGroup.getByRole("button", { name: /Review cleanup/ }),
+  ).toHaveCount(0);
+  expect(mutations.length).toBe(beforeUnverifiedToggle);
   // A category includes the selected root itself, and never an outside ancestor.
   const modulesRoot = path.join(root, "beta", "node_modules");
   await page.getByRole("button", { name: "New scan", exact: true }).click();
@@ -198,7 +227,7 @@ try {
     .getByLabel("Folder category", { exact: true })
     .selectOption("dependencies");
   await expect(page.locator(".folder-total-summary")).toContainText(
-    "2 matching folders",
+    "2 recorded matches",
   );
   await page
     .getByRole("button", { name: "Expand node_modules", exact: true })
@@ -323,6 +352,178 @@ try {
       .locator(".settings-note")
       .filter({ hasText: "Windows system folders" }),
   ).toContainText("Folder totals scans have no file or directory cap");
+
+  // Exercise mixed lower-bound, cached, unknown, policy-excluded, and unavailable report evidence without mutations.
+  const latestState = await fetch(
+    `http://127.0.0.1:${app.server.address().port}/api/state`,
+  ).then((r) => r.json());
+  const evidenceScanId = "99999999-9999-4999-8999-999999999999";
+  const evidenceReport = {
+    id: evidenceScanId,
+    root,
+    name: "evidence-mix",
+    operation: "folder-sizes",
+    status: "partial",
+    lifecycle: "completed",
+    startedAt: "2026-12-01T10:00:00.000Z",
+    completedAt: "2026-12-01T10:01:00.000Z",
+    durationMs: 1000,
+    totalBytes: 1_200_000_000,
+    fileCount: 4,
+    directoryCount: 5,
+    skipped: [
+      { path: path.join(root, "private-excluded"), reason: "Your exclusion" },
+    ],
+    errors: [
+      { path: path.join(root, "unavailable-dir"), reason: "Access is denied." },
+    ],
+    notices: [],
+    options: { operation: "folder-sizes", exclusions: ["private-excluded"], skipCloud: true },
+    coverage: {
+      status: "partial",
+      omissions: {
+        policyExcluded: 1,
+        protected: 0,
+        unavailable: 1,
+        changed: 0,
+        limited: 1,
+      },
+      details: [],
+      omittedDetailCount: 0,
+    },
+    freshness: {
+      kind: "mixed",
+      measuredAt: "2026-11-30T10:00:00.000Z",
+      sourceInventoryAt: "2026-12-01T10:01:00.000Z",
+      checkedAt: null,
+    },
+    sizeEvidence: {
+      kind: "cached",
+      logicalBytes: 1_200_000_000,
+      measuredAt: "2026-11-30T10:00:00.000Z",
+    },
+    folderSizing: {
+      accountingVersion: 2,
+      minimumBytes: 500_000_000,
+      basis: "logical-file-entries",
+      scopeComplete: false,
+      matchingCount: 1,
+      estimated: true,
+      cachedBranchCount: 1,
+      prunedDirectoryCount: 2,
+    },
+    directories: [
+      {
+        path: root,
+        bytes: 1_200_000_000,
+        fileCount: 4,
+        complete: false,
+        estimated: true,
+        sizeEvidence: {
+          kind: "cached",
+          logicalBytes: 1_200_000_000,
+          measuredAt: "2026-11-30T10:00:00.000Z",
+        },
+      },
+      {
+        path: path.join(root, "measured-old", "dist"),
+        bytes: 700_000_000,
+        fileCount: 1,
+        complete: true,
+        estimated: false,
+        measuredAt: "2026-11-29T10:00:00.000Z",
+        sizeEvidence: {
+          kind: "measured",
+          logicalBytes: 700_000_000,
+          measuredAt: "2026-11-29T10:00:00.000Z",
+        },
+      },
+      {
+        path: path.join(root, "lower-bound-branch", "node_modules"),
+        bytes: 10,
+        fileCount: 1,
+        complete: false,
+        estimated: false,
+        sizeEvidence: {
+          kind: "lower-bound",
+          logicalBytes: 10,
+          measuredAt: "2026-12-01T10:01:00.000Z",
+        },
+      },
+      {
+        path: path.join(root, "cached-small", "build"),
+        bytes: 50,
+        fileCount: 1,
+        complete: true,
+        estimated: true,
+        sizeEvidence: {
+          kind: "cached",
+          logicalBytes: 50,
+          measuredAt: "2026-11-30T10:00:00.000Z",
+        },
+      },
+      {
+        path: path.join(root, "unknown-size"),
+        bytes: 0,
+        fileCount: 0,
+        complete: false,
+        estimated: false,
+        sizeEvidence: {
+          kind: "unknown",
+          logicalBytes: null,
+          measuredAt: null,
+        },
+      },
+    ],
+  };
+  await page.route("**/api/state", (route) =>
+    route.fulfill({
+      json: {
+        ...latestState,
+        scans: [{ ...evidenceReport, directories: undefined, hasBreakdown: false }],
+      },
+    }),
+  );
+  await page.route(`**/api/scans/${evidenceScanId}`, (route) =>
+    route.fulfill({ json: evidenceReport }),
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "Folders", exact: true }).click();
+  await expect(page.locator(".folder-total-summary")).toContainText(
+    "1 recorded matches",
+  );
+  await expect(page.locator(".folder-total-summary")).toContainText(
+    "4 unverified leads",
+  );
+  const mixMutationsStart = mutations.length;
+  await page.locator(".unverified-leads-group > summary").click();
+  await expect(page.locator(".unverified-lead-row")).toHaveCount(4);
+  await expect(page.locator(".unverified-leads-group")).toContainText(
+    "Lower bound",
+  );
+  await expect(page.locator(".unverified-leads-group")).toContainText(
+    "Cached estimate",
+  );
+  await expect(page.locator(".unverified-leads-group")).toContainText(
+    "Size unknown",
+  );
+  await expect(
+    page
+      .locator(".unverified-leads-group")
+      .getByRole("button", { name: /Review cleanup/ }),
+  ).toHaveCount(0);
+  await page
+    .locator(".unverified-leads-group")
+    .getByRole("button", { name: "Refresh inventory", exact: true })
+    .click();
+  await expect(
+    page.getByLabel("Cached estimate", { exact: true }),
+  ).not.toBeChecked();
+  await expect(page.getByLabel("Folder path", { exact: true })).toHaveValue(
+    root,
+  );
+  expect(mutations.length).toBe(mixMutationsStart);
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(errors).toEqual([]);
   console.log(
     "Folder tree Chromium passed: hierarchy, pruning, filters, on-demand files, quick/fresh, history, desktop/mobile accessibility; no desktop launch.",

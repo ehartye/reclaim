@@ -23,19 +23,30 @@ export function ScanDialog({
   }) => Promise<void>;
   busy: boolean;
   setBusy: (v: boolean) => void;
-  preset?: { root?: string; operation?: string; folderMinBytes?: number };
+  preset?: {
+    root?: string;
+    operation?: string;
+    folderMinBytes?: number;
+    folderScanMode?: "fresh" | "quick" | "cached";
+  };
 }) {
-  const [root, setRoot] = useState(
-      preset?.root ||
-        state?.scans[0]?.root ||
-        state?.locations.find((l) => l.label === "Downloads")?.path ||
-        state?.locations[0]?.path ||
-        "",
-    ),
+  const initialRoot =
+    preset?.root !== undefined
+      ? preset.root
+      : preset?.folderScanMode !== undefined
+        ? ""
+        : state?.scans[0]?.root ||
+          state?.locations.find((l) => l.label === "Downloads")?.path ||
+          state?.locations[0]?.path ||
+          "";
+  const [root, setRoot] = useState(initialRoot),
     [folderMB, setFolderMB] = useState(
       (preset?.folderMinBytes ?? 500000000) / 1000000,
     ),
-    [quick, setQuick] = useState(true),
+    [cachedEstimate, setCachedEstimate] = useState(
+      preset?.folderScanMode === "quick" ||
+        preset?.folderScanMode === "cached",
+    ),
     [error, setError] = useState("");
   return (
     <Dialog onClose={onClose}>
@@ -49,7 +60,7 @@ export function ScanDialog({
               root,
               operation: "folder-sizes",
               folderMinBytes: Math.round(folderMB * 1000000),
-              folderScanMode: quick ? "quick" : "fresh",
+              folderScanMode: cachedEstimate ? "quick" : "fresh",
             });
           } catch (e) {
             setError((e as Error).message);
@@ -128,23 +139,24 @@ export function ScanDialog({
           <label className="scan-option">
             <input
               type="checkbox"
-              aria-label="Quick scan"
-              checked={quick}
-              onChange={(e) => setQuick(e.target.checked)}
+              aria-label="Cached estimate"
+              checked={cachedEstimate}
+              onChange={(e) => setCachedEstimate(e.target.checked)}
             />
             <div>
-              <strong>Quick scan</strong>
+              <strong>Cached estimate</strong>
               <p>
-                Reuse dated, complete totals for small branches. These estimates
-                can miss changes inside those folders. Uncheck for a fresh scan
-                that measures every accessible branch.
+                Opt-in reuse of complete small-branch totals from the last 24
+                hours (bound to volume, root, and exclusions). Deeper changes
+                inside reused branches can be missed. Leave unchecked for a Fresh
+                scan that measures every accessible branch.
               </p>
             </div>
           </label>
           <div className="restore-note">
             <strong>
-              {quick
-                ? "Small known branches can be skipped"
+              {cachedEstimate
+                ? "Small known branches within 24 hours can be reused"
                 : "Fresh folder totals"}
             </strong>
             <p>

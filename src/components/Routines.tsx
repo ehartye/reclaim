@@ -49,6 +49,10 @@ type Section = "settings" | "guidance" | "folders";
 export function Routines({
   api,
   scanId,
+  scanRoot,
+  sourceInventoryAt,
+  canScan = true,
+  onRefreshInventory,
   onPrepare,
   initialRoutineId,
   initialSection,
@@ -56,6 +60,10 @@ export function Routines({
 }: {
   api: (route: string, body?: unknown) => Promise<any>;
   scanId?: string;
+  scanRoot?: string;
+  sourceInventoryAt?: string | null;
+  canScan?: boolean;
+  onRefreshInventory?: (root?: string) => void;
   onPrepare: (request: { runId: string; candidateId: string }) => void;
   initialRoutineId?: string;
   initialSection?: "settings" | "guidance";
@@ -199,6 +207,7 @@ export function Routines({
   const stale =
     !!run && (!draft || signature(run.parameters) !== signature(draft));
   const invalidPreset = catalog?.invalidPresets[selected];
+  const presetNotice = catalog?.presetNotices?.[selected];
   const presentation = row
     ? presentRoutine(row, {
         invalidPreset,
@@ -209,6 +218,8 @@ export function Routines({
         now,
       })
     : null;
+  const runSourceInventoryAt =
+    presentation?.sourceInventoryAt || (scanId ? sourceInventoryAt || null : null);
 
   function useSaved() {
     if (busy || !catalog || !selected) return;
@@ -523,6 +534,11 @@ export function Routines({
             settings to correct and save it.
           </p>
         )}
+        {presetNotice && (
+          <div className="alert info" role="status">
+            {presetNotice}
+          </div>
+        )}
         {!valid && (
           <p className="routine-warning">
             Enter a valid size and age before saving or running.
@@ -562,24 +578,36 @@ export function Routines({
             <h3>Matching folders</h3>
             {run && (
               <p>
+                {presentation.thresholdCounts.qualifiedMatches} recorded matches ·{" "}
+                {presentation.thresholdCounts.unverifiedLeads} unverified leads ·{" "}
                 {presentation.counts.eligibleForReview} eligible for review ·{" "}
                 {presentation.counts.reviewOnly} review only
                 {presentation.counts.qualifiedGuidance
                   ? ` · ${presentation.counts.qualifiedGuidance} guided`
+                  : ""}
+                {runSourceInventoryAt
+                  ? ` · Inventory ${displayDate(runSourceInventoryAt)}`
                   : ""}
               </p>
             )}
           </div>
           {!run && (
             <p>
-              Check this routine to find matching folders. Cleanup is reviewed
-              separately.
+              Check this routine to find matching folders
+              {scanId && sourceInventoryAt
+                ? ` in saved inventory from ${displayDate(sourceInventoryAt)}`
+                : ""}
+              . Cleanup is reviewed separately.
             </p>
           )}
           {run?.candidates.length === 0 && (
             <p>
-              No matches under saved filters. Review the size threshold and
-              roots in Review settings.
+              No recorded matches
+              {runSourceInventoryAt
+                ? ` in saved inventory from ${displayDate(runSourceInventoryAt)}`
+                : " under saved filters"}
+              . Saved results do not establish current absence; review filters
+              in Review settings or run Refresh inventory.
             </p>
           )}
           {run?.candidates.map((candidate) => {
@@ -587,33 +615,53 @@ export function Routines({
               definition,
               candidate,
             );
+            const displayBytes =
+              candidate.sizeEvidence?.logicalBytes ?? candidate.logicalBytes;
+            const isCached =
+              candidate.estimated || candidate.sizeEvidence?.kind === "cached";
+            const isLowerBound =
+              candidate.sizeEvidence?.kind === "lower-bound" ||
+              (!candidate.complete && !isCached && displayBytes !== null);
             return (
               <article className="routine-candidate" key={candidate.id}>
                 <div className="routine-candidate-heading">
                   <strong>{candidate.label || "Folder to review"}</strong>
                   <span
-                    className={`routine-mode ${candidateView.reviewOnly ? "review-only" : candidate.mode}`}
+                    className={`routine-mode ${candidateView.unverifiedLead ? "unverified" : candidateView.reviewOnly ? "review-only" : candidate.mode}`}
                   >
                     {candidateView.eligibleForReview
                       ? "In-app review"
                       : candidateView.qualifiedGuidance
                         ? "Guided maintenance"
-                        : "Review only"}
+                        : candidateView.unverifiedLead
+                          ? "Threshold unverified · Review only"
+                          : "Review only"}
                   </span>
                 </div>
                 <code className="routine-path">{candidate.path}</code>
                 <div className="routine-candidate-size">
-                  {!scanId || candidate.logicalBytes === null
+                  {!scanId || displayBytes === null
                     ? "Size unknown"
-                    : `${candidate.estimated ? "≈ " : ""}${folderBytes(candidate.logicalBytes)}`}
+                    : `${isCached ? "≈ " : ""}${folderBytes(displayBytes)}`}
                   <small>
-                    {candidate.estimated ? "Estimated · " : ""}
+                    {isCached ? "Cached estimate · " : ""}
+                    {isLowerBound ? "Lower bound · " : ""}
                     {!candidate.complete ? "Incomplete · " : ""}
                     {scanId && candidate.recordedAt
                       ? `Recorded ${displayDate(candidate.recordedAt)}`
                       : "No recorded size date"}
                   </small>
                 </div>
+                {candidate.ageState && candidate.ageState !== "off" && (
+                  <p className="routine-age-annotation">
+                    Age annotation: {candidate.ageState.replaceAll("-", " ")}
+                    {candidate.newestActivityAt
+                      ? ` · folder metadata ${displayDate(new Date(candidate.newestActivityAt).toISOString())}`
+                      : ""}{" "}
+                    (annotation only; folder-own creation/write metadata is not
+                    last use, descendant activity, or disposability)
+                  </p>
+                )}
                 <p>{candidate.blockedReason || candidate.reason}</p>
                 {candidate.blockedReason &&
                   candidate.reason !== candidate.blockedReason && (
@@ -622,7 +670,7 @@ export function Routines({
                 {candidate.restore && (
                   <p>To use it again: {candidate.restore}</p>
                 )}
-                {candidateView.eligibleForReview && (
+                {candidateView.eligibleForReview && !candidateView.unverifiedLead && (
                   <button
                     className="secondary small"
                     disabled={!presentation.canPrepare || !!error}
@@ -706,7 +754,7 @@ export function Routines({
               </label>
               {definition.supportsAgeHint && (
                 <label>
-                  Age hint
+                  Age hint (annotation only)
                   <select
                     aria-label="Routine age hint"
                     value={draft.minimumAgeDays === null ? "off" : "on"}
@@ -718,13 +766,13 @@ export function Routines({
                     }
                   >
                     <option value="off">Off</option>
-                    <option value="on">Show older metadata</option>
+                    <option value="on">Annotate older metadata</option>
                   </select>
                 </label>
               )}
               {definition.supportsAgeHint && draft.minimumAgeDays !== null && (
                 <label>
-                  Minimum age hint in days
+                  Annotation threshold in days
                   <input
                     aria-label="Routine minimum age in days"
                     type="number"
@@ -785,8 +833,10 @@ export function Routines({
               </div>
             </fieldset>
             <p>
-              500 MB = 500,000,000 bytes. The threshold is strict. Age hints do
-              not prove a folder is unused.
+              500 MB = 500,000,000 bytes. The threshold is strict. Age
+              annotations neither filter folders nor block eligible cleanup:
+              folder-own creation/write metadata is not last use, complete
+              descendant activity, or disposability.
             </p>
           </details>
           <details
@@ -906,8 +956,24 @@ export function Routines({
         <div className="routine-batch-intro">
           <div>
             <p>Checks only. Cleanup is reviewed separately.</p>
+            <p className="routine-inventory-context">
+              {scanId
+                ? `Source inventory: ${sourceInventoryAt ? displayDate(sourceInventoryAt) : "Date unavailable"}${scanRoot ? ` · ${scanRoot}` : ""}`
+                : "No saved inventory selected. Size evidence is unknown; checks use bounded discovery."}
+            </p>
           </div>
           <div className="routine-actions">
+            {onRefreshInventory && (
+              <button
+                type="button"
+                className="secondary small"
+                disabled={!canScan || busy}
+                onClick={() => onRefreshInventory(scanRoot)}
+              >
+                <RefreshCw size={15} />
+                Refresh inventory
+              </button>
+            )}
             <button
               className="primary small"
               disabled={!catalog || busy || dirty}

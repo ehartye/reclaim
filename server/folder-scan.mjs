@@ -6,6 +6,25 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { rollupFolderRows } from "./folder-accounting.mjs";
+import {
+  computeFolderPolicyKey,
+  FOLDER_CACHE_MAX_AGE_MS,
+  getFolderCacheMeta,
+  normalizeCleanupChanges,
+} from "./folder-cache.mjs";
+import { latestChange } from "../shared/cleanup-changes.ts";
+import {
+  classifyOmissionReason,
+  emptyOmissionCounters,
+  hasAnyOmissions,
+  hasPartialOmissions,
+  isValidIsoDate,
+  MAX_OMISSION_DETAILS,
+} from "../shared/inventory-evidence.ts";
+
+function isValidIdentity(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 256;
+}
 
 async function* windows(options, signal) {
   const child = spawn(
@@ -58,16 +77,8 @@ async function* windows(options, signal) {
     await done;
   }
 }
+
 async function* portable(options, signal) {
-  const pending = [options.root];
-  const cache = new Map((options.folderCache || []).map((r) => [r.path, r]));
-  const blocked = (p) =>
-    options.exclusions.some((e) =>
-      path.isAbsolute(e)
-        ? p === e || p.startsWith(e + path.sep)
-        : p.split(path.sep).includes(e),
-    ) ||
-    (options.skipCloud && p.split(path.sep).some((s) => /^OneDrive/i.test(s)));
   for (let p = options.root; ;) {
     if ((await lstat(p)).isSymbolicLink())
       throw new Error("Choose a real folder without linked ancestors.");
@@ -75,6 +86,37 @@ async function* portable(options, signal) {
     if (next === p) break;
     p = next;
   }
+  const rootStat = await lstat(options.root, { bigint: true });
+  const volumeId =
+    rootStat.dev !== undefined && rootStat.dev !== null
+      ? String(rootStat.dev)
+      : null;
+  const rootDirId =
+    rootStat.ino !== undefined && rootStat.ino !== null
+      ? String(rootStat.ino)
+      : null;
+  yield { type: "root-identity", volumeId, rootDirId };
+
+  const identityMatches =
+    isValidIdentity(volumeId) &&
+    isValidIdentity(rootDirId) &&
+    isValidIdentity(options.expectedVolumeId) &&
+    isValidIdentity(options.expectedRootDirId) &&
+    volumeId === options.expectedVolumeId &&
+    rootDirId === options.expectedRootDirId;
+
+  const pending = [options.root];
+  const cache = identityMatches
+    ? new Map((options.folderCache || []).map((r) => [r.path, r]))
+    : new Map();
+  const blocked = (p) =>
+    options.exclusions.some((e) =>
+      path.isAbsolute(e)
+        ? p === e || p.startsWith(e + path.sep)
+        : p.split(path.sep).includes(e),
+    ) ||
+    (options.skipCloud && p.split(path.sep).some((s) => /^OneDrive/i.test(s)));
+
   while (pending.length && !signal?.aborted) {
     const dir = pending.pop();
     let directBytes = 0,
@@ -94,7 +136,12 @@ async function* portable(options, signal) {
       stamp = Math.trunc(stat.mtimeMs),
       birthStamp = Math.trunc(stat.birthtimeMs),
       saved = cache.get(dir);
-    if (saved && saved.stamp === stamp && saved.birthStamp === birthStamp) {
+    if (
+      saved &&
+      saved.stamp === stamp &&
+      saved.birthStamp === birthStamp &&
+      saved.bytes <= options.folderMinBytes
+    ) {
       yield {
         type: "directory",
         path: dir,
@@ -179,50 +226,177 @@ async function* portable(options, signal) {
     };
   }
 }
+
 export async function scanFolderSizes(
   input,
-  { signal, onProgress = () => {}, folderCache = [] } = {},
+  {
+    signal,
+    onProgress = () => {},
+    folderCache = [],
+    cleanupChanges,
+    now,
+  } = {},
 ) {
+  const rawMode =
+    input.folderScanMode === undefined ? "fresh" : input.folderScanMode;
+  if (rawMode !== "fresh" && rawMode !== "cached" && rawMode !== "quick") {
+    throw new Error("Choose fresh or cached folder scanning.");
+  }
   const options = {
     ...input,
     root: path.resolve(input.root),
     operation: "folder-sizes",
-    folderScanMode: input.folderScanMode || "quick",
+    folderScanMode: rawMode,
     folderMinBytes: input.folderMinBytes ?? 500000000,
     exclusions: (input.exclusions || []).map((e) =>
       path.isAbsolute(e) ? path.resolve(e) : e.replace(/[\\/]+$/, ""),
     ),
   };
   delete options.maxDirectories;
-  const eligible =
-    options.folderScanMode === "fresh"
-      ? []
-      : folderCache.filter((r) => {
-          const relative =
-            typeof r.path === "string"
-              ? path.relative(options.root, r.path)
-              : "..";
-          return (
-            r.complete === true &&
-            !r.estimated &&
-            r.bytes <= options.folderMinBytes &&
-            Number.isSafeInteger(r.bytes) &&
-            r.bytes >= 0 &&
-            Number.isSafeInteger(r.fileCount) &&
-            r.fileCount >= 0 &&
-            Number.isSafeInteger(r.directoryCount) &&
-            r.directoryCount > 0 &&
-            Number.isSafeInteger(r.stamp) &&
-            Number.isSafeInteger(r.birthStamp) &&
-            Number.isFinite(Date.parse(r.measuredAt)) &&
-            Date.parse(r.measuredAt) <= Date.now() &&
-            (relative === "" ||
-              (!relative.startsWith("..") && !path.isAbsolute(relative)))
-          );
-        });
+
+  const isCachedMode = rawMode === "cached" || rawMode === "quick";
+  const policyKey = computeFolderPolicyKey(options);
+  const nowMs =
+    now === undefined
+      ? Date.now()
+      : typeof now === "number"
+        ? now
+        : typeof now === "string"
+          ? Date.parse(now)
+          : NaN;
+  const changes = normalizeCleanupChanges(cleanupChanges);
+  const cacheNotices = [];
+  const pushCacheNotice = (notice) => {
+    if (notice && !cacheNotices.includes(notice)) cacheNotices.push(notice);
+  };
+
+  let eligible = [];
+  let expectedVolumeId = null;
+  let expectedRootDirId = null;
+
+  if (isCachedMode) {
+    const cacheRecords = Array.isArray(folderCache)
+      ? folderCache
+      : Array.isArray(folderCache?.records)
+        ? folderCache.records
+        : [];
+    const cacheMeta = Array.isArray(folderCache)
+      ? getFolderCacheMeta(folderCache)
+      : folderCache && typeof folderCache === "object"
+        ? folderCache
+        : null;
+
+    if (!Number.isFinite(nowMs)) {
+      pushCacheNotice(
+        "Folder cache not reused: reference clock is invalid; recounted freshly.",
+      );
+    } else if (cacheMeta?.status === "missing") {
+      // No saved cache file exists yet; healthy fresh count.
+    } else if (cacheMeta?.status === "rejected") {
+      pushCacheNotice(cacheMeta.reason);
+    } else if (!cacheMeta) {
+      if (cacheRecords.length > 0) {
+        pushCacheNotice(
+          "Folder cache not reused: saved cache lacks volume and root directory identity; recounted freshly.",
+        );
+      }
+    } else if (cacheMeta.version !== undefined && cacheMeta.version !== 2) {
+      pushCacheNotice(
+        "Folder cache not reused: legacy or unsupported cache version; recounted freshly.",
+      );
+    } else if (
+      !isValidIdentity(cacheMeta.volumeId) ||
+      !isValidIdentity(cacheMeta.rootDirId)
+    ) {
+      pushCacheNotice(
+        "Folder cache not reused: saved cache is missing volume or root directory identity; recounted freshly.",
+      );
+    } else if (cacheMeta.policyKey && cacheMeta.policyKey !== policyKey) {
+      pushCacheNotice(
+        "Folder cache not reused: scan root or exclusion settings changed; recounted freshly.",
+      );
+    } else {
+      expectedVolumeId = cacheMeta.volumeId;
+      expectedRootDirId = cacheMeta.rootDirId;
+      const metaRejections = cacheMeta.rejections || {};
+      let expiredCount = metaRejections.expired || 0;
+      let futureDateCount = metaRejections.futureDate || 0;
+      let invalidRecordCount = metaRejections.invalidRecord || 0;
+      let cleanupInvalidatedCount = metaRejections.cleanupInvalidated || 0;
+
+      eligible = cacheRecords.filter((r) => {
+        if (!r || typeof r !== "object") {
+          invalidRecordCount += 1;
+          return false;
+        }
+        if (r.complete !== true || r.estimated) {
+          return false;
+        }
+        if (
+          !Number.isSafeInteger(r.bytes) ||
+          r.bytes < 0 ||
+          !Number.isSafeInteger(r.fileCount) ||
+          r.fileCount < 0 ||
+          !Number.isSafeInteger(r.directoryCount) ||
+          r.directoryCount <= 0 ||
+          !Number.isSafeInteger(r.stamp) ||
+          !Number.isSafeInteger(r.birthStamp)
+        ) {
+          invalidRecordCount += 1;
+          return false;
+        }
+        if (!isValidIsoDate(r.measuredAt)) {
+          invalidRecordCount += 1;
+          return false;
+        }
+        const measuredMs = Date.parse(r.measuredAt);
+        if (!Number.isFinite(measuredMs) || measuredMs > nowMs) {
+          futureDateCount += 1;
+          return false;
+        }
+        if (nowMs - measuredMs > FOLDER_CACHE_MAX_AGE_MS) {
+          expiredCount += 1;
+          return false;
+        }
+        if (!(latestChange(r.path, changes) < measuredMs)) {
+          cleanupInvalidatedCount += 1;
+          return false;
+        }
+        const relative =
+          typeof r.path === "string" ? path.relative(options.root, r.path) : "..";
+        if (
+          !(
+            relative === "" ||
+            (!relative.startsWith("..") && !path.isAbsolute(relative))
+          )
+        ) {
+          return false;
+        }
+        return r.bytes <= options.folderMinBytes;
+      });
+
+      if (expiredCount > 0) {
+        pushCacheNotice(
+          "Folder cache not reused for all entries: some saved branch measurements exceeded the 24-hour age limit and were recounted freshly.",
+        );
+      }
+      if (futureDateCount > 0 || invalidRecordCount > 0) {
+        pushCacheNotice(
+          "Folder cache not reused for all entries: some saved branch measurements had invalid or future timestamps and were recounted freshly.",
+        );
+      }
+      if (cleanupInvalidatedCount > 0) {
+        pushCacheNotice(
+          "Folder cache not reused for all entries: some saved branch measurements overlapped a recorded cleanup and were recounted freshly.",
+        );
+      }
+    }
+  }
+
   const info = await lstat(options.root);
   if (!info.isDirectory() || info.isSymbolicLink())
     throw new Error("Choose a regular folder.");
+
   const result = {
     id: randomUUID(),
     root: options.root,
@@ -242,9 +416,25 @@ export async function scanFolderSizes(
       "Parent and child matches overlap. Do not add their sizes together.",
     ],
     options,
+    volumeId: null,
+    rootDirId: null,
+    policyKey,
   };
+
   const dirs = new Map();
   const issues = [];
+  const omissions = emptyOmissionCounters();
+  const omissionDetails = [];
+  const omittedDetailCountRef = { value: 0 };
+  const pushOmission = (kind, omissionPath, reason) => {
+    omissions[kind] += 1;
+    if (omissionDetails.length < MAX_OMISSION_DETAILS) {
+      omissionDetails.push({ kind, path: omissionPath, reason });
+    } else {
+      omittedDetailCountRef.value += 1;
+    }
+  };
+
   let cacheDirectory;
   if (process.platform === "win32" && eligible.length) {
     cacheDirectory = await mkdtemp(
@@ -270,6 +460,12 @@ export async function scanFolderSizes(
         .join("\n"),
     );
   }
+  const backendOptions = {
+    ...options,
+    ...(expectedVolumeId ? { expectedVolumeId } : {}),
+    ...(expectedRootDirId ? { expectedRootDirId } : {}),
+  };
+
   let incomplete = false,
     lastProgress = 0;
   const emit = () => {
@@ -286,8 +482,31 @@ export async function scanFolderSizes(
   if (!signal?.aborted)
     try {
       for await (const entry of process.platform === "win32"
-        ? windows(options, signal)
-        : portable({ ...options, folderCache: eligible }, signal)) {
+        ? windows(backendOptions, signal)
+        : portable({ ...backendOptions, folderCache: eligible }, signal)) {
+        if (entry.type === "root-identity") {
+          result.volumeId = isValidIdentity(entry.volumeId)
+            ? entry.volumeId
+            : null;
+          result.rootDirId = isValidIdentity(entry.rootDirId)
+            ? entry.rootDirId
+            : null;
+          if (isCachedMode && expectedVolumeId && expectedRootDirId) {
+            if (!result.volumeId || !result.rootDirId) {
+              pushCacheNotice(
+                "Folder cache not reused: volume or root directory identity is unavailable on this filesystem; recounted freshly.",
+              );
+            } else if (
+              result.volumeId !== expectedVolumeId ||
+              result.rootDirId !== expectedRootDirId
+            ) {
+              pushCacheNotice(
+                "Folder cache not reused: volume or root directory identity changed; recounted freshly.",
+              );
+            }
+          }
+          continue;
+        }
         if (entry.type === "directory") {
           if (
             !Number.isSafeInteger(entry.directBytes) ||
@@ -308,10 +527,18 @@ export async function scanFolderSizes(
           });
         } else {
           incomplete = true;
-          issues.push(entry.path);
-          if (entry.type === "limit") result.notices.push(entry.reason);
-          else {
-            const list = entry.type === "skip" ? result.skipped : result.errors;
+          if (entry.type === "limit") {
+            result.notices.push(entry.reason);
+            const kind = classifyOmissionReason(entry.reason, "notice");
+            issues.push({ path: entry.path || options.root, kind });
+            pushOmission(kind, entry.path || options.root, entry.reason);
+          } else {
+            const source = entry.type === "skip" ? "skip" : "error";
+            const kind = classifyOmissionReason(entry.reason, source);
+            issues.push({ path: entry.path, kind });
+            pushOmission(kind, entry.path, entry.reason);
+            const list =
+              entry.type === "skip" ? result.skipped : result.errors;
             if (list.length < 1000)
               list.push({ path: entry.path, reason: entry.reason });
           }
@@ -321,33 +548,59 @@ export async function scanFolderSizes(
       }
     } catch (e) {
       incomplete = true;
-      result.errors.push({ path: options.root, reason: e.message });
+      if (result.errors.length < 1000)
+        result.errors.push({ path: options.root, reason: e.message });
+      const kind = classifyOmissionReason(e.message, "error");
+      issues.push({ path: options.root, kind });
+      pushOmission(kind, options.root, e.message);
     }
   if (cacheDirectory)
     await rm(cacheDirectory, { recursive: true, force: true });
   delete options.cacheFile;
-  incomplete = rollupFolderRows(dirs, issues, result.startedAt) || incomplete;
-  result.directories = [...dirs.values()].map((d) => ({
-    path: d.path,
-    bytes: d.bytes,
-    fileCount: d.fileCount,
-    complete: d.complete,
-    estimated: Boolean(d.estimated),
-    stamp: d.stamp,
-    birthStamp: d.birthStamp,
-    hasGitFile: Boolean(d.hasGitFile),
-    directoryCount: d.directoryCount,
-    measuredAt: d.measuredAt || result.startedAt,
-  }));
+
+  result.completedAt = new Date().toISOString();
+  result.durationMs = Math.max(
+    0,
+    Date.parse(result.completedAt) - Date.parse(result.startedAt),
+  );
+  incomplete = rollupFolderRows(dirs, issues, result.completedAt) || incomplete;
+  result.directories = [...dirs.values()].map((d) => {
+    const measuredAt = d.measuredAt || result.completedAt;
+    const sizeEvidence = d.sizeEvidence
+      ? {
+          ...d.sizeEvidence,
+          measuredAt:
+            d.sizeEvidence.logicalBytes === null ? null : measuredAt,
+        }
+      : {
+          kind: d.estimated
+            ? "cached"
+            : d.complete === true
+              ? "measured"
+              : "lower-bound",
+          logicalBytes: d.bytes,
+          measuredAt,
+        };
+    return {
+      path: d.path,
+      bytes: d.bytes,
+      fileCount: d.fileCount,
+      complete: d.complete,
+      estimated: Boolean(d.estimated),
+      stamp: d.stamp,
+      birthStamp: d.birthStamp,
+      hasGitFile: Boolean(d.hasGitFile),
+      directoryCount: d.directoryCount,
+      measuredAt,
+      sizeEvidence,
+    };
+  });
   result.directoryCount = dirs.size;
   result.status = signal?.aborted
     ? "cancelled"
     : incomplete
       ? "partial"
       : "completed";
-  result.completedAt = new Date().toISOString();
-  result.durationMs =
-    Date.parse(result.completedAt) - Date.parse(result.startedAt);
   result.folderSizing = {
     accountingVersion: 2,
     minimumBytes: options.folderMinBytes,
@@ -370,6 +623,7 @@ export async function scanFolderSizes(
       .filter((d) => !d.cachedDirectories)
       .reduce((n, d) => n + d.directFiles, 0),
   };
+
   if (result.folderSizing.estimated) {
     result.folderSizing.cacheDate = new Date(
       [...dirs.values()].reduce(
@@ -382,16 +636,83 @@ export async function scanFolderSizes(
     ).toISOString();
     result.folderSizing.scopeComplete = false;
     if (result.status !== "cancelled") result.status = "partial";
+    const limitedCount =
+      result.folderSizing.cachedBranchCount > 0
+        ? result.folderSizing.cachedBranchCount
+        : 1;
+    omissions.limited += limitedCount;
+    if (omissionDetails.length < MAX_OMISSION_DETAILS) {
+      omissionDetails.push({
+        kind: "limited",
+        path: options.root,
+        reason: "Cached branch pruning omitted descendant inspection.",
+      });
+    } else {
+      omittedDetailCountRef.value += 1;
+    }
     result.notices.push(
-      "Quick scan reused dated small-branch totals and skipped their children. Descendants may have changed without changing this folder timestamp; use Fresh to recount every branch. Mixed totals are estimates, not lower bounds.",
+      "Cached estimate reused dated small-branch totals and skipped their children. Descendants may have changed without changing this folder timestamp; use Fresh to recount every branch. Mixed totals are estimates, not lower bounds.",
     );
   }
+
+  if (signal?.aborted && omissions.limited === 0) {
+    pushOmission("limited", options.root, "Scan stopped before finishing.");
+  }
+
   if (result.status !== "completed" && !result.folderSizing.estimated)
     result.notices.push(
       "Coverage is incomplete; folder totals are lower bounds for the entries counted. Unseen matches may remain.",
     );
+
+  for (const notice of cacheNotices) {
+    result.notices.push(notice);
+  }
+
+  const lifecycle = signal?.aborted ? "cancelled" : "completed";
+  const coverageStatus =
+    hasPartialOmissions(omissions) ||
+    signal?.aborted ||
+    result.folderSizing.estimated
+      ? "partial"
+      : "complete";
+  const freshnessMeasuredAt = result.folderSizing.estimated
+    ? result.folderSizing.cacheDate
+    : result.completedAt;
+  const freshnessKind = result.folderSizing.estimated
+    ? result.folderSizing.freshFileCount > 0 ||
+      result.folderSizing.visitedDirectoryCount > 0
+      ? "mixed"
+      : "cached"
+    : "fresh";
+
+  result.lifecycle = lifecycle;
+  result.coverage = {
+    status: coverageStatus,
+    omissions,
+    details: omissionDetails,
+    omittedDetailCount: omittedDetailCountRef.value,
+  };
+  result.freshness = {
+    kind: freshnessKind,
+    measuredAt: freshnessMeasuredAt,
+    sourceInventoryAt: result.completedAt,
+    checkedAt: null,
+  };
+  result.sizeEvidence = {
+    kind: result.folderSizing.estimated
+      ? "cached"
+      : coverageStatus === "complete" &&
+          !hasAnyOmissions(omissions) &&
+          result.status === "completed"
+        ? "measured"
+        : "lower-bound",
+    logicalBytes: result.totalBytes,
+    measuredAt: freshnessMeasuredAt,
+  };
+
   return result;
 }
+
 export async function inspectFolderFiles({
   root,
   exclusions = [],
