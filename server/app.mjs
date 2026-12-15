@@ -7,7 +7,14 @@ import {
   respondToError,
   httpTimeoutOptions,
 } from "./http-boundary.mjs";
-import { readFile, writeFile, mkdir, rename, lstat } from "node:fs/promises";
+import {
+  readFile,
+  writeFile,
+  mkdir,
+  rename,
+  lstat,
+  readdir,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { openFolder } from "./reveal.mjs";
@@ -35,6 +42,18 @@ import {
 } from "./routine-discovery.mjs";
 import { getRoutineGuide } from "./routine-guides.mjs";
 import { probeNpmGuides } from "./routine-probes.mjs";
+import {
+  compactRoutineSummaries,
+  findRoutineSummaryInvalidation,
+  toInvalidatedRoutineSummary,
+} from "../shared/routine-summaries.ts";
+import {
+  buildPersistedRoutineSummary,
+  loadRoutineSummaries,
+  projectRoutineSummaries,
+} from "./routine-summaries.mjs";
+import { readSpaceBreakdown } from "./space-breakdown.mjs";
+import { startBreakdownWorker } from "./breakdown-worker.mjs";
 
 const appRoot = fileURLToPath(new URL("../", import.meta.url));
 const csvCell = (value) =>
@@ -148,9 +167,11 @@ export async function createApp({
     scans: stored?.scans || [],
     cleanups: stored?.cleanups || [],
     routines: loadRoutinePresets(stored?.routines),
+    routineSummaries: loadRoutineSummaries(stored?.routineSummaries),
   };
   const token = randomBytes(32).toString("hex");
   let job = null;
+  const breakdownJobs = new Map();
   let writeChain = Promise.resolve();
   const save = () => {
     const body = JSON.stringify(state);
@@ -210,6 +231,25 @@ export async function createApp({
       const index = state.cleanups.findIndex((r) => r.id === record.id);
       if (index >= 0) state.cleanups[index] = record;
       else state.cleanups.unshift(record);
+      if (
+        record.status === "deleted" ||
+        (record.status === "partial" &&
+          ((record.deletedFiles ?? 0) > 0 || (record.deletedBytes ?? 0) > 0))
+      ) {
+        const nextSummaries = { ...state.routineSummaries };
+        let changed = false;
+        for (const [routineId, entry] of Object.entries(nextSummaries)) {
+          if (!entry || entry.invalidated === true) continue;
+          const inv = findRoutineSummaryInvalidation(entry, state.cleanups);
+          if (inv.invalidated) {
+            nextSummaries[routineId] = toInvalidatedRoutineSummary(entry, inv);
+            changed = true;
+          }
+        }
+        if (changed) {
+          state.routineSummaries = compactRoutineSummaries(nextSummaries);
+        }
+      }
       await save();
     },
   });
@@ -310,9 +350,26 @@ export async function createApp({
       if (url.pathname.startsWith("/api/")) {
         res.setHeader("Cache-Control", "no-store");
         if (req.method === "GET" && url.pathname === "/api/state") {
+          const breakdownIds = new Set();
+          try {
+            for (const name of await readdir(dataDir)) {
+              if (name.endsWith(".breakdown.json")) {
+                breakdownIds.add(name.slice(0, -".breakdown.json".length));
+              }
+            }
+          } catch {}
           json({
             product: "reclaim",
             ...state,
+            scans: state.scans.map((scan) => ({
+              ...scan,
+              hasBreakdown: breakdownIds.has(scan.id),
+            })),
+            routineSummaries: projectRoutineSummaries(
+              state.routineSummaries,
+              state.cleanups,
+              routineDefinitions,
+            ),
             token,
             locations,
             cleanupBusy,
@@ -329,6 +386,46 @@ export async function createApp({
         }
         if (req.method === "GET" && url.pathname === "/api/routines") {
           json(routineCatalog());
+          return;
+        }
+        if (
+          req.method === "GET" &&
+          url.pathname === "/api/routines/summaries"
+        ) {
+          json({
+            summaries: projectRoutineSummaries(
+              state.routineSummaries,
+              state.cleanups,
+              routineDefinitions,
+            ),
+          });
+          return;
+        }
+        const breakdownGetMatch = url.pathname.match(
+          /^\/api\/scans\/([a-f\d-]+)\/breakdown$/,
+        );
+        if (req.method === "GET" && breakdownGetMatch) {
+          const scanId = breakdownGetMatch[1];
+          if (!state.scans.some((s) => s.id === scanId))
+            throw error("Scan not found.", 404);
+          const result = await readSpaceBreakdown(dataDir, scanId);
+          if (!result.ok) {
+            if (result.reason === "not-found") {
+              sendJson(
+                res,
+                { error: result.message, code: "BREAKDOWN_NOT_GENERATED" },
+                404,
+              );
+              return;
+            }
+            sendJson(
+              res,
+              { error: result.message, code: "BREAKDOWN_UNREADABLE" },
+              400,
+            );
+            return;
+          }
+          json(result.breakdown);
           return;
         }
         const match = url.pathname.match(
@@ -413,6 +510,7 @@ export async function createApp({
             state.routines = next;
             for (const [id, item] of routineRuns)
               if (item.run.routineId === body.routineId) routineRuns.delete(id);
+            delete state.routineSummaries[body.routineId];
             await save();
           });
           json(routineCatalog());
@@ -495,6 +593,17 @@ export async function createApp({
                 409,
               );
             run.notices.push(...probe.notices);
+            const previousSummaries = state.routineSummaries;
+            state.routineSummaries = compactRoutineSummaries({
+              ...state.routineSummaries,
+              [definition.id]: buildPersistedRoutineSummary(run, definition),
+            });
+            try {
+              await save();
+            } catch (saveError) {
+              state.routineSummaries = previousSummaries;
+              throw saveError;
+            }
             pruneRoutineRuns();
             routineRuns.set(run.id, { run, expiresAt: Date.now() + 300000 });
             pruneRoutineRuns();
@@ -663,11 +772,57 @@ export async function createApp({
           json({ ok: true });
           return;
         }
+        const breakdownPostMatch = url.pathname.match(
+          /^\/api\/scans\/([a-f\d-]+)\/breakdown$/,
+        );
+        if (breakdownPostMatch) {
+          if (closed) throw error("Reclaim is shutting down.", 503);
+          const scanId = breakdownPostMatch[1];
+          if (!state.scans.some((s) => s.id === scanId))
+            throw error("Scan not found.", 404);
+          let active = breakdownJobs.get(scanId);
+          if (!active) {
+            const worker = startBreakdownWorker({ dataDir, scanId });
+            const promise = worker.promise.finally(() => {
+              if (breakdownJobs.get(scanId) === active) {
+                breakdownJobs.delete(scanId);
+              }
+            });
+            promise.catch(() => {});
+            active = {
+              promise,
+              terminate: worker.terminate,
+            };
+            breakdownJobs.set(scanId, active);
+          }
+          try {
+            const breakdown = await active.promise;
+            if (closed) {
+              throw error("Reclaim is shutting down.", 409);
+            }
+            json(breakdown);
+          } catch (cause) {
+            if (closed || cause?.code === "ABORTED") {
+              throw error("Reclaim is shutting down.", 409);
+            }
+            if (cause?.status && cause.status < 500 && cause.code) {
+              sendJson(
+                res,
+                { error: cause.message, code: cause.code },
+                cause.status,
+              );
+              return;
+            }
+            throw cause;
+          }
+          return;
+        }
         if (url.pathname === "/api/settings") {
           if (cleanupBusy)
             throw error("Wait for the cleanup inspection to finish.", 409);
           state.settings = { ...state.settings, ...validate(body, true) };
           routineRuns.clear();
+          state.routineSummaries = {};
           await save();
           json(state.settings);
           return;
@@ -822,10 +977,21 @@ export async function createApp({
     if (closed) return;
     closed = true;
     job?.controller.abort();
+    const activeBreakdowns = [...breakdownJobs.values()].map(async (active) => {
+      try {
+        await active.terminate();
+      } catch {}
+      try {
+        await active.promise;
+      } catch {}
+    });
     try {
-      await job?.promise;
-      await cleanupIdle;
-      await writeChain;
+      await Promise.all([
+        job?.promise,
+        ...activeBreakdowns,
+        cleanupIdle,
+        writeChain,
+      ]);
     } finally {
       await vite?.close();
       if (server.listening) {

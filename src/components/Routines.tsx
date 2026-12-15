@@ -6,6 +6,7 @@ import type {
   RoutinePreset,
   RoutineRun,
   RoutineGuide,
+  RoutineSummaryEntry,
 } from "../types";
 import { folderBytes } from "../folder-format";
 import {
@@ -49,13 +50,22 @@ export function Routines({
   api,
   scanId,
   onPrepare,
+  initialRoutineId,
+  initialSection,
+  onInitialHandled,
 }: {
   api: (route: string, body?: unknown) => Promise<any>;
   scanId?: string;
   onPrepare: (request: { runId: string; candidateId: string }) => void;
+  initialRoutineId?: string;
+  initialSection?: "settings" | "guidance";
+  onInitialHandled?: () => void;
 }) {
   const [snapshot, setSnapshot] =
     useState<RoutineBatchState<RoutineRun> | null>(null);
+  const [persistedSummaries, setPersistedSummaries] = useState<
+    Record<string, RoutineSummaryEntry>
+  >({});
   const [selected, setSelected] = useState("");
   const [draft, setDraft] = useState<RoutinePreset | null>(null);
   const [rootText, setRootText] = useState("");
@@ -84,6 +94,14 @@ export function Routines({
     setError("");
     setMessage("");
     apiRef
+      .current("routines/summaries")
+      .then((data: { summaries?: Record<string, RoutineSummaryEntry> }) => {
+        if (live && data && typeof data.summaries === "object" && data.summaries) {
+          setPersistedSummaries(data.summaries);
+        }
+      })
+      .catch(() => {});
+    apiRef
       .current("routines")
       .then((next: RoutineCatalog) => {
         if (!live) return;
@@ -95,6 +113,27 @@ export function Routines({
         });
         batch.current = model;
         setSnapshot(model.getState());
+        if (initialRoutineId) {
+          const def = next.definitions.find((d) => d.id === initialRoutineId);
+          if (def) {
+            const preset = structuredClone(next.presets[def.id]);
+            setSelected(def.id);
+            selectedRef.current = def.id;
+            setDraft(preset);
+            setRootText(preset.roots.join("\n"));
+            setSettingsOpen(initialSection === "settings");
+            setEvidenceOpen(false);
+            setGuidanceOpen(initialSection === "guidance");
+            moveTo(
+              initialSection === "guidance"
+                ? "routine-guidance"
+                : initialSection === "settings"
+                  ? "routine-settings"
+                  : "routine-detail",
+            );
+          }
+          onInitialHandled?.();
+        }
       })
       .catch((e) => {
         if (live) setError(e.message);
@@ -288,6 +327,12 @@ export function Routines({
       if (current !== revision.current || batch.current !== model) return;
       model.replaceCatalog(next);
       model.clearResult(id);
+      setPersistedSummaries((prev) => {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
       if (selectedRef.current === id) {
         setDraft(next.presets[id]);
         setRootText(next.presets[id].roots.join("\n"));
@@ -983,6 +1028,18 @@ export function Routines({
                 now,
               });
               const expanded = selected === item.id;
+              const persisted =
+                entry.status === "not-run"
+                  ? persistedSummaries[item.id]
+                  : undefined;
+              const persistedMismatch =
+                !!persisted &&
+                Boolean(persisted.scanId || scanId) &&
+                persisted.scanId !== scanId;
+              const actionLabel =
+                persisted && view.action.kind === "check"
+                  ? "Check again"
+                  : view.action.label;
               return (
                 <Fragment key={item.id}>
                   <tr
@@ -1004,20 +1061,50 @@ export function Routines({
                       <span className={`routine-status ${entry.status}`}>
                         {statusLabels[entry.status]}
                       </span>
+                      {persisted && (
+                        <p
+                          className={`routine-persisted-note ${persisted.invalidated ? "invalidated" : ""}`}
+                        >
+                          {persisted.invalidated
+                            ? `Invalidated after cleanup of ${persisted.invalidatedByPath || "overlapping folder"} (${displayDate(persisted.invalidatedAt)}) · Last checked ${displayDate(persisted.checkedAt)}`
+                            : `Last checked ${displayDate(persisted.checkedAt)} · Read-only${persistedMismatch ? " · Different scan" : ""}`}
+                        </p>
+                      )}
                     </th>
                     <td data-label="Recorded size">
-                      <span className="routine-potential">
-                        {!summary || summary.knownBytes === null
-                          ? "Size unknown"
-                          : `${summary.estimated ? "≈ " : ""}${folderBytes(summary.knownBytes)} recorded`}
-                      </span>
-                      {summary && (
-                        <small>
-                          {summary.candidateCount} matching folders ·{" "}
-                          {summary.unknownSizeCount} unknown size
-                          {summary.estimated ? " · Estimated" : ""}
-                          {summary.incomplete ? " · Incomplete sizes" : ""}
-                        </small>
+                      {summary ? (
+                        <>
+                          <span className="routine-potential">
+                            {summary.knownBytes === null
+                              ? "Size unknown"
+                              : `${summary.estimated ? "≈ " : ""}${folderBytes(summary.knownBytes)} recorded`}
+                          </span>
+                          <small>
+                            {summary.candidateCount} matching folders ·{" "}
+                            {summary.unknownSizeCount} unknown size
+                            {summary.estimated ? " · Estimated" : ""}
+                            {summary.incomplete ? " · Incomplete sizes" : ""}
+                          </small>
+                        </>
+                      ) : persisted && persisted.invalidated === false ? (
+                        <>
+                          <span className="routine-potential">
+                            {persisted.summary.knownBytes === null
+                              ? "Size unknown"
+                              : `${persisted.summary.estimated ? "≈ " : ""}${folderBytes(persisted.summary.knownBytes)} recorded`}
+                          </span>
+                          <small>
+                            {persisted.summary.candidateCount} matching folders
+                            · {persisted.summary.unknownSizeCount} unknown size
+                            {persisted.summary.estimated ? " · Estimated" : ""}
+                            {persisted.summary.incomplete
+                              ? " · Incomplete sizes"
+                              : ""}{" "}
+                            · Saved summary
+                          </small>
+                        </>
+                      ) : (
+                        <span className="routine-potential">Size unknown</span>
                       )}
                     </td>
                     <td data-label="What you can do">
@@ -1030,13 +1117,22 @@ export function Routines({
                         disabled={view.action.disabled}
                         onClick={() => compactAction(entry, view.action.kind)}
                       >
-                        {view.action.label}
+                        {actionLabel}
                       </button>
                       {view.action.reason &&
                         (entry.status !== "not-run" ||
                           view.action.disabled) && (
                           <p className="routine-action-reason">
                             {view.action.reason}
+                          </p>
+                        )}
+                      {entry.status === "not-run" &&
+                        persisted &&
+                        !persisted.invalidated &&
+                        !view.action.disabled && (
+                          <p className="routine-action-reason">
+                            Saved summary is read-only. Check again before
+                            reviewing cleanup.
                           </p>
                         )}
                       {entry.run && view.counts.reviewOnly > 0 && (

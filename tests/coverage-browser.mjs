@@ -47,7 +47,7 @@ const fixture = {
   },
   directories: [],
 };
-state.scans = [{ ...fixture, operation: "folder-sizes" }];
+state.scans = [{ ...fixture, operation: "folder-sizes", hasBreakdown: false }];
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext({
   viewport: { width: 1440, height: 1050 },
@@ -71,6 +71,7 @@ await page.route("**/api/**", async (route) => {
 });
 try {
   await page.goto(origin);
+  await page.getByRole("button", { name: "Folders", exact: true }).click();
   await page
     .getByRole("button", { name: "View coverage", exact: true })
     .click();

@@ -1,3 +1,7 @@
+declare global {
+  var process: { platform?: string } | undefined;
+}
+
 export type FileEntry = {
   path: string;
   size: number;
@@ -87,7 +91,7 @@ export type ScanSummary = Pick<
   | "totalBytes"
   | "fileCount"
   | "durationMs"
-> & { coverageKey?: string; operation: "folder-sizes" };
+> & { coverageKey?: string; operation: "folder-sizes"; hasBreakdown?: boolean };
 export type Settings = {
   developmentRoots: string[];
   exclusions: string[];
@@ -99,6 +103,20 @@ export type {
   RoutinePreset,
   RoutinePresetState,
 } from "../shared/routines.ts";
+export type {
+  SpaceBreakdown,
+  SpaceBreakdownDirectory,
+  SpaceBreakdownVolume,
+  SpaceBreakdownGap,
+} from "../shared/space-breakdown.ts";
+export type {
+  PersistedRoutineCandidate,
+  PersistedRoutineCoverage,
+  PersistedRoutineSummaryValue,
+  PersistedRoutineSummary,
+  InvalidatedRoutineSummary,
+  RoutineSummaryEntry,
+} from "../shared/routine-summaries.ts";
 export type RoutineGuide = {
   title: string;
   mode: import("../shared/routines.ts").RoutineMode;
@@ -128,6 +146,10 @@ export type RoutineCatalog = {
 };
 export type State = {
   routines?: import("../shared/routines.ts").RoutinePresetState;
+  routineSummaries?: Record<
+    string,
+    import("../shared/routine-summaries.ts").RoutineSummaryEntry
+  >;
   cleanupBusy: boolean;
   cleanups: CleanupRecord[];
   token: string;

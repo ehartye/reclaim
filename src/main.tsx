@@ -10,6 +10,7 @@ import {
   FolderGit2,
   HardDrive,
   History,
+  LayoutGrid,
   LoaderCircle,
   Plus,
   Settings2,
@@ -22,17 +23,19 @@ import { ScanDialog } from "./components/ScanDialog";
 import { CoverageDialog } from "./components/CoverageDialog";
 import { CleanupDialog } from "./components/CleanupDialog";
 import { LargeFolders } from "./components/LargeFolders";
+import { LandingSummary } from "./components/LandingSummary";
 import { Routines } from "./components/Routines";
 import { presentScanCoverage } from "./scan-coverage";
 import { bytes, date, scanDelta } from "./types";
 import type { Scan, State, Settings } from "./types";
 import "./styles.css";
-type View = "Folders" | "Routines" | "History" | "Settings";
+type View = "Summary" | "Folders" | "Routines" | "History" | "Settings";
 type LoadState = "loading" | "empty" | "ready" | "failed";
 function App() {
   const [state, setState] = useState<State | null>(null),
     [scan, setScan] = useState<Scan | null>(null),
-    [view, setView] = useState<View>("Folders");
+    [selectedScanId, setSelectedScanId] = useState(""),
+    [view, setView] = useState<View>("Summary");
   const [workspaceStatus, setWorkspaceStatus] = useState<LoadState>("loading"),
     [reportStatus, setReportStatus] = useState<LoadState>("empty");
   const [failure, setFailure] = useState(""),
@@ -53,6 +56,11 @@ function App() {
     [routineCleanupRequest, setRoutineCleanupRequest] = useState<{
       runId: string;
       candidateId: string;
+    } | null>(null),
+    [cleanupVersion, setCleanupVersion] = useState(0),
+    [routineInitial, setRoutineInitial] = useState<{
+      routineId: string;
+      section?: "settings" | "guidance";
     } | null>(null);
   const latest = useRef(""),
     loaded = useRef(false),
@@ -159,14 +167,15 @@ function App() {
           setExclusionDraft(next.settings.exclusions.join("\n"));
           setDevelopmentDraft(next.settings.developmentRoots.join("\n"));
           latest.current = current?.id || "";
-          if (current) void load(current.id);
+          setSelectedScanId(current?.id || "");
         } else if (current && current.id !== latest.current) {
           latest.current = current.id;
-          void load(current.id);
+          setSelectedScanId(current.id);
           notify("Scan ready to explore");
         } else if (!current && latest.current) {
           latest.current = "";
           selectedId.current = "";
+          setSelectedScanId("");
           ++reportRequest.current;
           setScan(null);
           setReportStatus("empty");
@@ -190,6 +199,11 @@ function App() {
       clearTimeout(toastTimer.current);
     };
   }, []);
+  useEffect(() => {
+    if (view === "Folders" && selectedScanId && selectedId.current !== selectedScanId) {
+      void load(selectedScanId);
+    }
+  }, [view, selectedScanId]);
   useEffect(() => {
     if (!reportOpen) return;
     const close = (e: PointerEvent) => {
@@ -253,7 +267,7 @@ function App() {
           className="brand"
           onClick={(e) => {
             e.preventDefault();
-            navigate("Folders");
+            navigate("Summary");
           }}
         >
           <img src="/favicon.svg" alt="" />
@@ -265,6 +279,7 @@ function App() {
         <nav aria-label="Main navigation">
           {(
             [
+              ["Summary", LayoutGrid],
               ["Folders", FolderOpen],
               ["Routines", ShieldCheck],
               ["History", History],
@@ -389,7 +404,7 @@ function App() {
           <section className="page-heading">
             <div>
               <div className="eyebrow">
-                {scan
+                {view === "Folders" && scan
                   ? `FOLDER SCAN · ${date(scan.completedAt)}`
                   : "LOCAL WORKSPACE"}
               </div>
@@ -397,6 +412,8 @@ function App() {
               <p>
                 {
                   {
+                    Summary:
+                      "See what uses space on your drive and which cleanup candidates were checked last.",
                     Folders:
                       "Every folder above your size threshold, across the selected search area.",
                     Routines:
@@ -438,6 +455,28 @@ function App() {
               <LoaderCircle className="spin" size={28} />
               <p>Loading workspace…</p>
             </div>
+          )}
+          {view === "Summary" && workspaceStatus !== "loading" && state && (
+            <LandingSummary
+              state={state}
+              api={api}
+              selectedScanId={selectedScanId}
+              onSelectScanId={setSelectedScanId}
+              canScan={canScan}
+              cleanupVersion={cleanupVersion}
+              onNewScan={() => setScanOpen(true)}
+              onExploreFolders={(id) => {
+                setSelectedScanId(id);
+                navigate("Folders");
+                void load(id);
+              }}
+              onOpenRoutines={(routineId, section) => {
+                setRoutineInitial(routineId ? { routineId, section } : null);
+                navigate("Routines");
+              }}
+              onPrepareRoutine={setRoutineCleanupRequest}
+              notify={notify}
+            />
           )}
           {view === "Folders" && workspaceStatus !== "loading" && (
             <>
@@ -540,6 +579,7 @@ function App() {
                       className="history-row"
                       key={s.id}
                       onClick={() => {
+                        setSelectedScanId(s.id);
                         navigate("Folders");
                         void load(s.id);
                       }}
@@ -594,10 +634,13 @@ function App() {
           )}
           {view === "Routines" && state && (
             <Routines
-              key={scan?.id || "no-report"}
+              key={selectedScanId || "no-report"}
               api={api}
-              scanId={scan?.id}
+              scanId={selectedScanId || undefined}
               onPrepare={setRoutineCleanupRequest}
+              initialRoutineId={routineInitial?.routineId}
+              initialSection={routineInitial?.section}
+              onInitialHandled={() => setRoutineInitial(null)}
             />
           )}
           {view === "Settings" && settings && (
@@ -781,6 +824,7 @@ function App() {
             setRoutineCleanupRequest(null);
           }}
           onDone={(result) => {
+            setCleanupVersion((v) => v + 1);
             void api("state")
               .then((next: State) => setState(next))
               .catch((e) => notify("Refresh failed: " + e.message));
