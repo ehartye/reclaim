@@ -187,7 +187,8 @@ async function stateInfo(dataDir) {
     !object(state.settings) ||
     !Array.isArray(state.scans) ||
     !Array.isArray(state.cleanups) ||
-    (state.reviews !== undefined && !object(state.reviews))
+    (state.reviews !== undefined && !object(state.reviews)) ||
+    (state.routineSummaries !== undefined && !object(state.routineSummaries))
   )
     fail("Saved state has malformed fields; refusing to reconstruct defaults.");
   const settings = { ...state.settings };
@@ -217,6 +218,7 @@ async function stateInfo(dataDir) {
     delete settings[retired];
   const sanitized = { ...state, settings, scans: [] };
   delete sanitized.reviews;
+  if ("routineSummaries" in state) sanitized.routineSummaries = {};
   const hashes = {};
   for (const field of Object.keys(sanitized).sort())
     if (field !== "scans") hashes[field] = digest(sanitized[field]);
@@ -230,6 +232,8 @@ async function stateInfo(dataDir) {
 }
 function classify(relative) {
   if (new RegExp(`^${UUID}\\.json$`, "i").test(relative)) return "report";
+  if (new RegExp(`^${UUID}\\.breakdown\\.json$`, "i").test(relative))
+    return "space-breakdown";
   if (
     ["activation-before.json", "ignored-folder-review.json"].includes(relative)
   )
@@ -242,6 +246,7 @@ function classify(relative) {
   if (relative === "intelligence/measurements.json") return "measurements";
   if (
     relative === "intelligence/measurements.json.tmp" ||
+    new RegExp(`^${UUID}\\.breakdown\\.tmp$`, "i").test(relative) ||
     new RegExp(`^intelligence/${UUID}\\.${UUID}\\.tmp$`, "i").test(relative) ||
     new RegExp(
       `^intelligence/folders-[0-9a-f]{64}\\.json\\.${UUID}\\.tmp$`,

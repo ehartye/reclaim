@@ -149,6 +149,7 @@ try {
     fullPage: true,
   });
   await page.reload();
+  await page.getByRole("button", { name: "Folders", exact: true }).click();
   await expect(page.locator(".folder-tree-row")).toHaveCount(1);
   await page.getByRole("button", { name: "History", exact: true }).click();
   await page.locator(".history-row").click();

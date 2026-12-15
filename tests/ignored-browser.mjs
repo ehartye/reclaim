@@ -110,6 +110,7 @@ try {
     .click();
   await expect(page.locator(".ignored-folder-row")).toHaveCount(2);
   await page.reload();
+  await page.getByRole("button", { name: "Folders", exact: true }).click();
   await expect(page.getByLabel("Folder category", { exact: true })).toHaveValue(
     "ignored",
   );

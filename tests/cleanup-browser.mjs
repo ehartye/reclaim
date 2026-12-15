@@ -132,6 +132,7 @@ try {
   await page.getByRole("button", { name: "Close", exact: true }).click();
   expect(app.state.cleanups[0].status).toBe("deleted");
   await page.reload();
+  await page.getByRole("button", { name: "Folders", exact: true }).click();
   await expect(
     page.getByText("Cleanup changed this search area after the scan.", {
       exact: true,

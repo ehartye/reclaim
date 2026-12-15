@@ -1118,8 +1118,18 @@ try {
   await audit();
   await page.screenshot({ path: "review/routines-mobile.png", fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1050 });
+  await page.route("**/api/routines/summaries", (route) =>
+    route.fulfill({ json: { summaries: {} } }),
+  );
   await verifyDecisionWorkspace();
   await verifyBatchWorkspace();
+  await page.unroute("**/api/routines/summaries");
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  await page.getByRole("button", { name: "Routines", exact: true }).click();
+  await expect(
+    row("npm-cache").getByRole("button", { name: "Check again", exact: true }),
+  ).toBeVisible();
+  await expect(row("npm-cache")).toContainText("Last checked");
   // Saved-directory preparation remains independent from routine server IDs.
   await page.getByRole("button", { name: "Folders", exact: true }).click();
   await page

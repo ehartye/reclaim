@@ -18,7 +18,7 @@ const app = await createApp({ dataDir: path.join(temp, "state") });
 await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${app.server.address().port}`;
 const state = await fetch(base + "/api/state").then((r) => r.json());
-const summary = { ...report, operation: "folder-sizes" };
+const summary = { ...report, operation: "folder-sizes", hasBreakdown: false };
 const browser = await chromium.launch({ headless: true });
 const failures = [];
 await mkdir("review", { recursive: true });
@@ -40,10 +40,17 @@ try {
     const page = await context.newPage();
     page.setDefaultTimeout(3000);
     const posts = [],
+      fullReportRequests = [],
       errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     page.on("request", (r) => {
       if (r.method() === "POST") posts.push(r.url());
+      if (
+        r.method() === "GET" &&
+        /\/api\/scans\/[^/]+$/.test(new URL(r.url()).pathname)
+      ) {
+        fullReportRequests.push(r.url());
+      }
     });
     await page.addInitScript(() => {
       window.navigationSnapshots = [];
@@ -75,7 +82,7 @@ try {
               },
       });
     });
-    await page.route("**/api/scans/*", async (route) => {
+    await page.route(/\/api\/scans\/[^/]+$/, async (route) => {
       if (["delayed-report", "navigation-during-report"].includes(scenario))
         await reportGate;
       const status =
@@ -106,19 +113,14 @@ try {
       await expect(
         page.getByRole("navigation", { name: "Main navigation" }),
       ).toBeVisible();
-      const settings = page.getByRole("button", {
+      const foldersNav = page.getByRole("button", {
         name: "Folders",
         exact: true,
       });
-      await settings.focus();
-      if (scenario.startsWith("delayed")) {
+      await foldersNav.focus();
+      if (scenario === "delayed-state") {
         await expect(
-          page.getByText(
-            scenario === "delayed-state"
-              ? "Loading workspace…"
-              : "Loading folder report…",
-            { exact: true },
-          ),
+          page.getByText("Loading workspace…", { exact: true }),
         ).toBeVisible();
         await page.screenshot({
           path: `review/startup-${scenario}-desktop.png`,
@@ -131,27 +133,62 @@ try {
         });
         await page.setViewportSize({ width: 1440, height: 1050 });
       }
-      let focusTarget = settings;
-      if (scenario === "navigation-during-report") {
+      let focusTarget = foldersNav;
+      const loadsReport = [
+        "delayed-report",
+        "navigation-during-report",
+        "failed-report",
+        "missing-report",
+        "unsupported-report",
+      ].includes(scenario);
+      if (loadsReport) {
+        releaseState();
         await expect(
-          page.getByText("Loading folder report…", { exact: true }),
+          page.getByRole("button", {
+            name: "Generate breakdown from saved scan",
+            exact: true,
+          }),
         ).toBeVisible();
-        focusTarget = page.getByRole("button", {
-          name: "Scan settings",
-          exact: true,
-        });
-        await focusTarget.click();
+        expect(fullReportRequests).toEqual([]);
+        expect(posts).toEqual([]);
+        await foldersNav.click();
+        if (scenario === "delayed-report") {
+          await expect(
+            page.getByText("Loading folder report…", { exact: true }),
+          ).toBeVisible();
+          await page.screenshot({
+            path: `review/startup-${scenario}-desktop.png`,
+            fullPage: true,
+          });
+          await page.setViewportSize({ width: 390, height: 844 });
+          await page.screenshot({
+            path: `review/startup-${scenario}-mobile.png`,
+            fullPage: true,
+          });
+          await page.setViewportSize({ width: 1440, height: 1050 });
+        } else if (scenario === "navigation-during-report") {
+          await expect(
+            page.getByText("Loading folder report…", { exact: true }),
+          ).toBeVisible();
+          focusTarget = page.getByRole("button", {
+            name: "Scan settings",
+            exact: true,
+          });
+          await focusTarget.click();
+        }
+      } else {
+        releaseState();
       }
-      releaseState();
       releaseReport();
-      if (["empty", "delayed-state"].includes(scenario))
+      if (["empty", "delayed-state"].includes(scenario)) {
         await expect(
           page.getByRole("heading", {
             name: "No folder scans yet",
             exact: true,
           }),
         ).toBeVisible();
-      else if (scenario === "delayed-report")
+        expect(fullReportRequests).toEqual([]);
+      } else if (scenario === "delayed-report")
         await expect(page.locator(".folder-tree-row")).toHaveCount(1);
       else if (scenario === "navigation-during-report") {
         await expect(
